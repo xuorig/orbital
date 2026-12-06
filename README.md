@@ -4,8 +4,6 @@ A review pane for the [Rex](https://www.superlogical.com/rex) terminal. It opens
 your AI agent, shows what the agent has changed, lets you comment on lines of the
 diff, and sends those comments back to the agent as a message.
 
-<img width="1608" height="1045" alt="Screenshot 2026-12-06 at 11 48 49 AM" src="https://github.com/user-attachments/assets/fa6b060d-8714-47ff-8a50-2b0c5f4235fc" />
-
 Orbital is an early prototype. It has been used on macOS with Claude Code as the
 agent.
 
