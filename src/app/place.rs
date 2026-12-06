@@ -38,7 +38,7 @@ impl PlaceKind {
 pub fn place_at(rows: &[ViewRow], index: usize) -> Option<Place> {
     let row = rows.get(index)?;
     let kind = match &row.kind {
-        RowKind::File => PlaceKind::File,
+        RowKind::Gap | RowKind::File => PlaceKind::File,
         RowKind::Hunk { position, .. } => PlaceKind::Hunk(*position),
         RowKind::Line(line) => PlaceKind::Line(anchor_of(line)?, line.text.clone()),
         RowKind::Comment(comment) => PlaceKind::Comment(comment.anchor),
@@ -66,7 +66,10 @@ pub fn find_place(rows: &[ViewRow], place: &Place) -> Option<usize> {
         _ => None,
     };
     // Rows are in the order of their files' paths.
-    let file_or_next = || rows.iter().position(|row| row.file.path() >= place.path.as_str());
+    let file_or_next = || {
+        let mut rows = rows.iter();
+        rows.position(|row| !matches!(row.kind, RowKind::Gap) && row.file.path() >= place.path.as_str())
+    };
     find(&place.kind).or_else(line_of_comment).or_else(file_or_next)
 }
 

@@ -21,12 +21,17 @@ use crate::review::comment_count;
 type Hints = &'static [(&'static str, &'static str)];
 
 pub fn draw(frame: &mut Frame, app: &mut App) {
-    let [header, body, footer] = Layout::vertical([
+    let [header, top_rule, body, bottom_rule, footer] = Layout::vertical([
+        Constraint::Length(1),
         Constraint::Length(1),
         Constraint::Min(0),
         Constraint::Length(1),
+        Constraint::Length(1),
     ])
     .areas(frame.area());
+    for rule in [top_rule, bottom_rule] {
+        draw_rule(frame, rule);
+    }
 
     let view = &*app;
     let screen = screen::of(view);
@@ -84,11 +89,22 @@ fn draw_header(frame: &mut Frame, area: Rect, title: Line, app: &App) {
     }
     let status = Line::from(status);
 
-    let [left, right] =
-        Layout::horizontal([Constraint::Min(0), Constraint::Length(status.width() as u16)])
-            .areas(area);
+    // A title too long for the pane is cut, with room left before the status.
+    let [left, _, right] = Layout::horizontal([
+        Constraint::Min(0),
+        Constraint::Length(2),
+        Constraint::Length(status.width() as u16),
+    ])
+    .areas(area);
     frame.render_widget(title, left);
     frame.render_widget(status, right);
+}
+
+/// A thin line across the pane, which sets the page apart from the header
+/// and the footer.
+fn draw_rule(frame: &mut Frame, area: Rect) {
+    let rule = "─".repeat(area.width as usize);
+    frame.render_widget(Line::styled(rule, theme::RULE), area);
 }
 
 fn agent_label(agent: &Agent) -> Vec<Span<'static>> {

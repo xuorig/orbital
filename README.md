@@ -9,6 +9,12 @@ diff, and sends those comments back to the agent as a message.
 Orbital is an early prototype. It has been used on macOS with Claude Code as the
 agent.
 
+<p align="center">
+  <img src="docs/screenshots/1-main.png" alt="Orbital's main page: changed files with their diffs nested under them, two review comments under the lines they are about, and the list of comments at the bottom" width="800">
+  <br>
+  <sub>The main page: each changed file with its diff, comments under their lines, and the review so far at the bottom.</sub>
+</p>
+
 ## Install
 
 You need Rex, git and a Rust toolchain.
@@ -54,6 +60,12 @@ changes can be reviewed without leaving the page. A larger diff starts closed;
 
 While you write a comment, `enter` saves it and `esc` cancels.
 
+<p align="center">
+  <img src="docs/screenshots/2-file.png" alt="One file given the whole screen, with a comment being written under a line" width="680">
+  <br>
+  <sub>A file with the screen to itself, and a comment being written.</sub>
+</p>
+
 `S` pastes your comments into the agent's prompt and submits them. Each comment
 goes with its file, its line number and the line it is about.
 
@@ -79,9 +91,21 @@ Sending a review, or pressing `m`, marks every file on screen as reviewed and
 switches to **since your last review**. The page is empty until the agent changes
 something, and then shows only that.
 
+<p align="center">
+  <img src="docs/screenshots/3-since-review.png" alt="Orbital after a review was sent: only the agent's changes made in answer to the three comments are listed" width="680">
+  <br>
+  <sub>After sending three comments: only what the agent changed in answer.</sub>
+</p>
+
 The other bases still list every change. There, a reviewed file is dimmed, has a `✓`
 and its diff is closed. When the agent changes it again, it loses the mark, and its
 diff opens again unless it is long.
+
+<p align="center">
+  <img src="docs/screenshots/4-reviewed.png" alt="Every change since start: the README, unchanged since the review, is dimmed and closed with a check mark, and the files the agent changed again are open" width="680">
+  <br>
+  <sub>Since start, the README is reviewed and closed; the files the agent changed again are open.</sub>
+</p>
 
 The files and their diffs update on their own as files change. A comment moves
 with the line it is about; if that line is rewritten, the comment is shown above
@@ -90,8 +114,8 @@ the diff instead.
 Comments you haven't sent, and the last review, are saved in
 `.git/orbital/review.json` and come back the next time Orbital opens in the
 repository. Two Orbital panes on one checkout overwrite each other's saved comments,
-so keep one per checkout. `X` deletes the ones you no longer want, including comments on files that
-are no longer changed.
+so keep one per checkout. `X` deletes the ones you no longer want, including
+comments on files that are no longer changed.
 
 To read the changes, Orbital writes the work tree to a git tree, through a copy of
 the index kept in the system's temporary directory. The real index isn't touched.

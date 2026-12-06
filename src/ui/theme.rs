@@ -13,6 +13,7 @@ pub const ADDED: Style = Style::new().fg(Color::Green);
 pub const REMOVED: Style = Style::new().fg(Color::Red);
 pub const HUNK: Style = Style::new().fg(Color::Cyan);
 pub const COMMENT: Style = Style::new().fg(Color::Yellow);
+pub const RULE: Style = Style::new().fg(Color::DarkGray);
 
 /// The letter and color that stand for a file's status.
 pub fn status(status: Status) -> Span<'static> {
@@ -33,17 +34,20 @@ pub fn renamed_from(change: &FileChange) -> Option<Span<'static>> {
     Some(Span::styled(format!("{old_path} → "), DIM))
 }
 
-/// How many lines a diff adds and removes, as `+3 -1`. Nothing for a diff
-/// with no lines.
+/// How many lines a diff adds and removes, as `+3 -1`. A count of zero is
+/// left out, so a new file shows only `+12`.
 pub fn line_counts(diff: &FileDiff) -> Vec<Span<'static>> {
-    if diff.hunks.is_empty() {
-        return Vec::new();
-    }
     let (added, removed) = diff.line_counts();
-    vec![
-        Span::styled(format!("  +{added}"), ADDED),
-        Span::styled(format!(" -{removed}"), REMOVED),
-    ]
+    let mut spans = Vec::new();
+    let mut gap = "  ";
+    if added > 0 {
+        spans.push(Span::styled(format!("{gap}+{added}"), ADDED));
+        gap = " ";
+    }
+    if removed > 0 {
+        spans.push(Span::styled(format!("{gap}-{removed}"), REMOVED));
+    }
+    spans
 }
 
 /// The first column of a row: a bar on the selected row.

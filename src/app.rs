@@ -473,6 +473,20 @@ impl App {
             Motion::Top => cursor.move_to(0, len),
             Motion::Bottom => cursor.move_to(usize::MAX, len),
         }
+        let upward = matches!(motion, Motion::Up | Motion::HalfPageUp);
+        self.step_off_gap(upward);
+    }
+
+    /// Moves the cursor off a gap between files: up to the end of the diff
+    /// above when `upward`, and otherwise down to the next file's name,
+    /// which always follows a gap.
+    fn step_off_gap(&mut self, upward: bool) {
+        let rows = self.rows();
+        if !rows.get(self.cursor.selected).is_some_and(|row| matches!(row.kind, RowKind::Gap)) {
+            return;
+        }
+        let len = rows.len();
+        self.cursor.move_by(if upward { -1 } else { 1 }, len);
     }
 
     /// Starts a comment on the selected line, or opens the one already
@@ -658,6 +672,7 @@ impl App {
         let row = find_place(&rows, place).unwrap_or(self.cursor.selected);
         let len = rows.len();
         self.cursor.move_to(row, len);
+        self.step_off_gap(false);
     }
 
     /// Moves the cursor to the row that shows `place`, and scrolls so that

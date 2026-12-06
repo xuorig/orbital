@@ -60,6 +60,9 @@ pub struct ViewRow<'a> {
 }
 
 pub enum RowKind<'a> {
+    /// An empty row on the main page between an open diff and the next
+    /// file, which belongs to that next file. The cursor passes over it.
+    Gap,
     /// The file's name, on the main page.
     File,
     /// A hunk's header. `position` counts the hunks of the file's diff.
@@ -97,6 +100,10 @@ pub fn screen_rows<'a>(
         return rows;
     }
     for file in files {
+        // An open diff ends with space before the next file's name.
+        if rows.last().is_some_and(|row: &ViewRow| !matches!(row.kind, RowKind::File)) {
+            rows.push(ViewRow { file, kind: RowKind::Gap });
+        }
         rows.push(ViewRow { file, kind: RowKind::File });
         if file.is_open() || draft.is_some_and(|draft| draft.path == file.path()) {
             push_diff_rows(&mut rows, file, review, draft);

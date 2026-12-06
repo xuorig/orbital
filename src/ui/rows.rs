@@ -29,6 +29,7 @@ pub fn render(
         let marker = theme::marker(selected);
         let width = row.file.number_width;
         let line = match &row.kind {
+            RowKind::Gap => Line::default(),
             RowKind::File => {
                 let comments = review.in_file(row.file.path()).len();
                 file_line(marker, row.file, comments)
@@ -67,7 +68,7 @@ fn file_line<'a>(marker: Span<'a>, file: &'a FileView, comments: usize) -> Line<
     // A reviewed file steps back, so that what is new to read stands out.
     spans.push(match file.reviewed {
         true => Span::styled(name, theme::DIM),
-        false => Span::raw(name),
+        false => Span::raw(name).bold(),
     });
     match file.diff.unshown {
         Some(Unshown::Binary) => spans.push(Span::styled("  binary", theme::DIM)),
@@ -83,11 +84,19 @@ fn file_line<'a>(marker: Span<'a>, file: &'a FileView, comments: usize) -> Line<
     Line::from(spans)
 }
 
+/// A hunk's header. Its line ranges repeat what the line numbers show, so
+/// they step back, and the context after them, such as the function the
+/// hunk is in, stands out.
 fn hunk_line<'a>(marker: Span<'a>, indent: usize, hunk: &'a Hunk) -> Line<'a> {
+    let header = hunk.header.as_str();
+    // The ranges end at the second "@@".
+    let end = header.match_indices("@@").nth(1).map_or(header.len(), |(at, _)| at + 2);
+    let (ranges, context) = header.split_at(end);
     Line::from(vec![
         marker,
         Span::raw(" ".repeat(indent)),
-        Span::styled(hunk.header.as_str(), theme::HUNK),
+        Span::styled(ranges, theme::DIM),
+        Span::styled(context, theme::HUNK),
     ])
 }
 

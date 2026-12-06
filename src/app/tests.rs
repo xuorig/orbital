@@ -83,6 +83,7 @@ fn row_kinds(app: &App) -> String {
     app.rows()
         .iter()
         .map(|row| match &row.kind {
+            RowKind::Gap => ' ',
             RowKind::File => 'f',
             RowKind::Hunk { .. } => 'h',
             RowKind::Line(_) => 'l',
@@ -212,7 +213,7 @@ fn sending_needs_comments_and_an_agent() {
 #[test]
 fn the_main_page_shows_small_diffs_under_their_files() {
     let app = app_with(vec![("a.rs", parse_diff(DIFF)), ("big.rs", long_diff())]);
-    assert_eq!(row_kinds(&app), "fhllllf");
+    assert_eq!(row_kinds(&app), "fhllll f");
 }
 
 #[test]
@@ -222,11 +223,11 @@ fn a_diff_can_be_closed_and_opened() {
     press(&mut app, &[DOWN, DOWN, DOWN, Command::ToggleFold]);
     assert_eq!((row_kinds(&app).as_str(), selected(&app)), ("ff", 0));
     app.handle(Command::ToggleFold);
-    assert_eq!((row_kinds(&app).as_str(), selected(&app)), ("fhllllf", 0));
+    assert_eq!((row_kinds(&app).as_str(), selected(&app)), ("fhllll f", 0));
 
     // A large diff opens the same way.
     press(&mut app, &[Command::NextFile, Command::ToggleFold]);
-    assert_eq!(app.rows().len(), 6 + 1 + 41);
+    assert_eq!(app.rows().len(), 6 + 1 + 1 + 41);
 }
 
 #[test]
@@ -235,7 +236,7 @@ fn a_line_can_be_commented_on_from_the_main_page() {
     // Onto the first line of b.rs.
     press(&mut app, &[Command::NextFile, DOWN, DOWN]);
     comment(&mut app, "in b");
-    assert_eq!(row_kinds(&app), "fhllllfhlclll");
+    assert_eq!(row_kinds(&app), "fhllll fhlclll");
     assert_eq!(app.review.in_file("b.rs").len(), 1);
     assert!(app.review.in_file("a.rs").is_empty());
 }
@@ -250,9 +251,10 @@ fn a_file_name_takes_no_comment() {
 #[test]
 fn opening_a_file_keeps_the_cursor_on_its_line() {
     let mut app = app_with(vec![("a.rs", parse_diff(DIFF)), ("b.rs", parse_diff(DIFF))]);
-    // The removed line of b.rs: the tenth row of the page.
+    // The removed line of b.rs: the eleventh row of the page, after a.rs
+    // and the gap below it.
     press(&mut app, &[Command::NextFile, DOWN, DOWN, DOWN]);
-    assert_eq!(selected(&app), 9);
+    assert_eq!(selected(&app), 10);
 
     app.handle(Command::Open);
     assert_eq!(app.focus.as_ref().unwrap().path, "b.rs");
@@ -260,14 +262,14 @@ fn opening_a_file_keeps_the_cursor_on_its_line() {
 
     // Coming back, the cursor is on the line it moved to.
     press(&mut app, &[DOWN, Command::Back]);
-    assert_eq!(selected(&app), 10);
+    assert_eq!(selected(&app), 11);
 }
 
 #[test]
 fn leaving_a_file_whose_diff_is_closed_lands_on_its_name() {
     let mut app = app_with(vec![("a.rs", parse_diff(DIFF)), ("big.rs", long_diff())]);
     press(&mut app, &[Command::NextFile, Command::Open, DOWN, DOWN, Command::Back]);
-    assert_eq!(selected(&app), 6);
+    assert_eq!(selected(&app), 7);
 }
 
 #[test]
@@ -278,17 +280,17 @@ fn brackets_move_between_files() {
         ("c.rs", parse_diff(DIFF)),
     ]);
     press(&mut app, &[Command::NextFile]);
-    assert_eq!(selected(&app), 6);
+    assert_eq!(selected(&app), 7);
     // From inside b.rs, back goes to its name first, then to a.rs.
     press(&mut app, &[DOWN, DOWN, Command::PreviousFile]);
-    assert_eq!(selected(&app), 6);
+    assert_eq!(selected(&app), 7);
     press(&mut app, &[Command::PreviousFile]);
     assert_eq!(selected(&app), 0);
     // There is no file before the first or after the last.
     press(&mut app, &[Command::PreviousFile]);
     assert_eq!(selected(&app), 0);
     press(&mut app, &[Command::NextFile, Command::NextFile, Command::NextFile]);
-    assert_eq!(selected(&app), 12);
+    assert_eq!(selected(&app), 14);
 
     // A file that has the screen hands it to its neighbor.
     press(&mut app, &[Command::Open, Command::PreviousFile]);
@@ -299,9 +301,9 @@ fn brackets_move_between_files() {
 fn leaving_a_file_finds_the_main_page_scrolled_as_it_was() {
     let mut app = app_with(vec![("a.rs", parse_diff(DIFF)), ("b.rs", parse_diff(DIFF))]);
     // On the name of b.rs, with the page scrolled down by four rows.
-    app.cursor = Cursor { selected: 6, offset: 4 };
+    app.cursor = Cursor { selected: 7, offset: 4 };
     press(&mut app, &[Command::Open, DOWN, Command::Back]);
-    assert_eq!(app.cursor(), Cursor { selected: 8, offset: 4 });
+    assert_eq!(app.cursor(), Cursor { selected: 9, offset: 4 });
 }
 
 #[test]
@@ -503,7 +505,7 @@ fn what_the_agent_commits_stays_in_view() {
 fn reviewed_files_close_and_open_again_when_they_change() {
     let temp = repo_with_two_changes("app-reviewed");
     let mut app = App::new(temp.dir.clone(), None);
-    assert_eq!(row_kinds(&app), "fhllfhll");
+    assert_eq!(row_kinds(&app), "fhll fhll");
 
     // Marking shows what changes from then on, which is nothing yet.
     app.handle(Command::MarkReviewed);
@@ -589,4 +591,16 @@ fn a_review_whose_snapshot_git_cleaned_away_falls_back_to_the_start() {
     assert!(app.notice.as_ref().is_none_or(|notice| matches!(notice, Notice::Info(_))));
     assert_eq!(app.base, Base::Start);
     assert_eq!(paths(&app), [("a.txt", false), ("b.txt", false)]);
+}
+
+#[test]
+fn the_cursor_passes_over_the_gap_between_files() {
+    let mut app = app_with(vec![("a.rs", parse_diff(DIFF)), ("b.rs", parse_diff(DIFF))]);
+    assert_eq!(row_kinds(&app), "fhllll fhllll");
+    // From the last line of a.rs, down lands on b.rs's name, and back up.
+    app.cursor = Cursor { selected: 5, offset: 0 };
+    app.handle(DOWN);
+    assert_eq!(selected(&app), 7);
+    app.handle(UP);
+    assert_eq!(selected(&app), 5);
 }

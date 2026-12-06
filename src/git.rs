@@ -150,25 +150,16 @@ impl Repo {
             .collect();
         too_large.sort();
 
-        self.copy_index()?;
-        let excluded = too_large.iter().map(|path| format!(":(exclude,literal){path}"));
-        let mut add: Vec<String> = ["add", "--all", "--ignore-errors", "--", "."].map(String::from).into();
-        add.extend(excluded);
-        let add: Vec<&str> = add.iter().map(String::as_str).collect();
-        // A file that can't be read, or that goes away while git reads the
-        // tree, makes git fail after adding the others. The tree is still
-        // worth having, so the failure is let go.
-        let _ = self.git_with_index(&add);
-        // A file that was added while it was small, and has grown since, is
-        // taken out again.
-        if !too_large.is_empty() {
-            let mut remove: Vec<String> =
-                ["rm", "--cached", "--force", "--quiet", "--ignore-unmatch", "--"].map(String::from).into();
-            remove.extend(too_large.iter().map(|path| format!(":(literal){path}")));
-            let remove: Vec<&str> = remove.iter().map(String::as_str).collect();
-            self.git_with_index(&remove)?;
-        }
-        let tree = self.git_with_index(&["write-tree"])?.trim().to_string();
+        // The snapshot index is used again from one snapshot to the next,
+        // and git may since have cleaned away the contents it records for
+        // untracked files. Then a fresh copy of the real index is tried.
+        let tree = match self.write_tree(&too_large) {
+            Ok(tree) => tree,
+            Err(_) => {
+                self.copied.set(None);
+                self.write_tree(&too_large)?
+            }
+        };
 
         // Each unmerged entry is "mode id stage\tpath", once per stage.
         let unmerged = git(&self.root, &["ls-files", "--unmerged", "-z"])?;
@@ -227,6 +218,30 @@ impl Repo {
         // count as changed.
         paths.extend(now.too_large.iter().cloned());
         Ok(paths)
+    }
+
+    /// Adds the work tree to the snapshot index, apart from `too_large`,
+    /// and writes the index to a tree.
+    fn write_tree(&self, too_large: &[String]) -> Result<String> {
+        self.copy_index()?;
+        let excluded = too_large.iter().map(|path| format!(":(exclude,literal){path}"));
+        let mut add: Vec<String> = ["add", "--all", "--ignore-errors", "--", "."].map(String::from).into();
+        add.extend(excluded);
+        let add: Vec<&str> = add.iter().map(String::as_str).collect();
+        // A file that can't be read, or that goes away while git reads the
+        // tree, makes git fail after adding the others. The tree is still
+        // worth having, so the failure is let go.
+        let _ = self.git_with_index(&add);
+        // A file that was added while it was small, and has grown since, is
+        // taken out again.
+        if !too_large.is_empty() {
+            let mut remove: Vec<String> =
+                ["rm", "--cached", "--force", "--quiet", "--ignore-unmatch", "--"].map(String::from).into();
+            remove.extend(too_large.iter().map(|path| format!(":(literal){path}")));
+            let remove: Vec<&str> = remove.iter().map(String::as_str).collect();
+            self.git_with_index(&remove)?;
+        }
+        Ok(self.git_with_index(&["write-tree"])?.trim().to_string())
     }
 
     /// Brings the snapshot index up to date with the real one, by copying
@@ -506,6 +521,28 @@ pub mod tests {
         assert_ne!(first.tree, second.tree);
         let changes = repo.changes(&start, &second).unwrap();
         assert_eq!(changes[0].1.lines().map(|line| line.text.as_str()).collect::<Vec<_>>(), ["one", "three"]);
+    }
+
+    #[test]
+    fn a_snapshot_survives_git_cleaning_away_what_the_last_one_wrote() {
+        let temp = TempRepo::new("pruned");
+        temp.write("a.txt", "one\n");
+        temp.commit_all("first");
+        temp.write("notes.txt", "draft\n");
+        let repo = temp.repo();
+        repo.snapshot().unwrap();
+
+        // The blob of the untracked file is only in the snapshot index,
+        // which git doesn't know about, so this removes it. The snapshot
+        // index is dated later than the file, so that git trusts what the
+        // index records of the file without reading it again.
+        temp.git(&["gc", "--quiet", "--prune=now"]);
+        let later = SystemTime::now() + std::time::Duration::from_secs(5);
+        File::options().write(true).open(&repo.snapshot_index).unwrap().set_modified(later).unwrap();
+
+        let now = repo.snapshot().unwrap();
+        let changes = repo.changes(&repo.head().unwrap(), &now).unwrap();
+        assert_eq!(summary(&changes), [("notes.txt", Status::Untracked, (1, 0))]);
     }
 
     #[test]

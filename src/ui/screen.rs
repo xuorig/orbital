@@ -92,6 +92,7 @@ fn main_title(app: &App) -> Line<'static> {
         ]);
     };
     let count = match app.files.len() {
+        0 => "No changed files".to_string(),
         1 => "1 changed file".to_string(),
         n => format!("{n} changed files"),
     };
