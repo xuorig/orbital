@@ -1,0 +1,116 @@
+//! The comments waiting to be sent, listed under the file list.
+
+use ratatui::Frame;
+use ratatui::layout::Rect;
+use ratatui::style::Stylize;
+use ratatui::text::{Line, Span};
+use ratatui::widgets::Paragraph;
+
+use super::theme;
+use crate::review::{Review, location};
+
+/// The rows above the comments: a blank one, then the heading.
+const HEADING_ROWS: usize = 2;
+
+/// How many rows the summary takes of the `available` ones: none without
+/// comments, and never more than half, so the file list keeps its share.
+pub fn height(review: &Review, available: u16) -> u16 {
+    if review.is_empty() {
+        return 0;
+    }
+    let wanted = HEADING_ROWS + review.len();
+    wanted.min(available as usize / 2) as u16
+}
+
+pub fn render(frame: &mut Frame, area: Rect, review: &Review) {
+    frame.render_widget(Paragraph::new(lines(review, area.height as usize)), area);
+}
+
+/// The summary in `height` rows. When the comments don't all fit, the last
+/// row says how many are left out.
+fn lines(review: &Review, height: usize) -> Vec<Line<'_>> {
+    let room = height.saturating_sub(HEADING_ROWS);
+    let shown = if review.len() > room { room.saturating_sub(1) } else { review.len() };
+
+    let locations: Vec<String> = review
+        .iter()
+        .take(shown)
+        .map(|(path, comment)| location(path, comment.anchor))
+        .collect();
+    let width = locations.iter().map(|location| location.chars().count()).max().unwrap_or(0);
+
+    let mut lines = vec![Line::default(), Line::from(" Comments".bold())];
+    for (location, (_, comment)) in locations.into_iter().zip(review.iter()) {
+        lines.push(Line::from(vec![
+            Span::styled(format!("  {location:<width$}  "), theme::DIM),
+            Span::styled(comment.text.as_str(), theme::COMMENT),
+        ]));
+    }
+    if shown < review.len() {
+        let more = review.len() - shown;
+        lines.push(Line::styled(format!("  … and {more} more"), theme::DIM));
+    }
+    lines.truncate(height);
+    lines
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::review::{Anchor, Comment, Side};
+
+    fn review_of(count: u32) -> Review {
+        let mut review = Review::default();
+        for line in 1..=count {
+            let anchor = Anchor { line, side: Side::New };
+            let text = format!("comment {line}");
+            review.set("src/a.rs", Comment { anchor, quoted: String::new(), text });
+        }
+        review
+    }
+
+    fn text(review: &Review, height: usize) -> Vec<String> {
+        lines(review, height).iter().map(Line::to_string).collect()
+    }
+
+    #[test]
+    fn takes_no_room_without_comments() {
+        assert_eq!(height(&Review::default(), 40), 0);
+    }
+
+    #[test]
+    fn takes_a_row_per_comment_up_to_half_the_screen() {
+        assert_eq!(height(&review_of(3), 40), 5);
+        assert_eq!(height(&review_of(30), 40), 20);
+    }
+
+    #[test]
+    fn lists_each_comment_beside_its_location() {
+        let mut review = review_of(1);
+        let anchor = Anchor { line: 12, side: Side::Old };
+        review.set("b.rs", Comment { anchor, quoted: String::new(), text: "why?".into() });
+        assert_eq!(
+            text(&review, 4),
+            [
+                "",
+                " Comments",
+                "  b.rs:12 (removed line)  why?",
+                "  src/a.rs:1              comment 1",
+            ]
+        );
+    }
+
+    #[test]
+    fn says_how_many_comments_did_not_fit() {
+        assert_eq!(
+            text(&review_of(5), 5),
+            [
+                "",
+                " Comments",
+                "  src/a.rs:1  comment 1",
+                "  src/a.rs:2  comment 2",
+                "  … and 3 more",
+            ]
+        );
+    }
+}
