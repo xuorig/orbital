@@ -148,7 +148,8 @@ fn comment_line<'a>(
         let room = (columns as usize).saturating_sub(lead.chars().count() + 2);
         format!("{}█", end_of(comment.text, room))
     } else {
-        comment.text.to_string()
+        let room = (columns as usize).saturating_sub(lead.chars().count() + 1);
+        start_of(comment.text, room)
     };
     Line::from(vec![
         marker,
@@ -166,6 +167,22 @@ fn end_of(text: &str, room: usize) -> String {
     let shown = room.saturating_sub(1);
     let end: String = text.chars().skip(length - shown).collect();
     format!("…{end}")
+}
+
+/// The text, or as many of its first words as fit in `room` characters
+/// with a `…` after them when it is longer than that.
+pub(super) fn start_of(text: &str, room: usize) -> String {
+    if text.chars().count() <= room {
+        return text.to_string();
+    }
+    let shown: String = text.chars().take(room.saturating_sub(1)).collect();
+    // A word that doesn't fit whole is left out, unless it is the only one.
+    let next_is_space = text.chars().nth(shown.chars().count()).is_some_and(char::is_whitespace);
+    let words = match shown.rfind(char::is_whitespace) {
+        Some(space) if !next_is_space => &shown[..space],
+        _ => shown.as_str(),
+    };
+    format!("{}…", words.trim_end())
 }
 
 /// The text with tabs widened to spaces and other control characters, which
@@ -186,5 +203,13 @@ mod tests {
         assert_eq!(end_of("short", 10), "short");
         assert_eq!(end_of("exactly ten", 11), "exactly ten");
         assert_eq!(end_of("a comment that is too long", 9), "…too long");
+    }
+
+    #[test]
+    fn a_long_comment_shows_its_start_when_not_being_written() {
+        assert_eq!(start_of("short", 10), "short");
+        assert_eq!(start_of("a comment that is too long", 12), "a comment…");
+        assert_eq!(start_of("a comment that is too long", 15), "a comment that…");
+        assert_eq!(start_of("unbreakable", 6), "unbre…");
     }
 }

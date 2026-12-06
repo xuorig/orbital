@@ -6,6 +6,7 @@ use ratatui::style::Stylize;
 use ratatui::text::{Line, Span};
 use ratatui::widgets::Paragraph;
 
+use super::rows::start_of;
 use super::theme;
 use crate::review::{Review, location};
 
@@ -23,12 +24,14 @@ pub fn height(review: &Review, available: u16) -> u16 {
 }
 
 pub fn render(frame: &mut Frame, area: Rect, review: &Review) {
-    frame.render_widget(Paragraph::new(lines(review, area.height as usize)), area);
+    let lines = lines(review, area.height as usize, area.width as usize);
+    frame.render_widget(Paragraph::new(lines), area);
 }
 
-/// The summary in `height` rows. When the comments don't all fit, the last
-/// row says how many are left out.
-fn lines(review: &Review, height: usize) -> Vec<Line<'_>> {
+/// The summary in `height` rows of `columns`. When the comments don't all
+/// fit, the last row says how many are left out, and a comment too long
+/// for its row ends in `…`.
+fn lines(review: &Review, height: usize, columns: usize) -> Vec<Line<'_>> {
     let room = height.saturating_sub(HEADING_ROWS);
     let shown = if review.len() > room { room.saturating_sub(1) } else { review.len() };
 
@@ -41,9 +44,10 @@ fn lines(review: &Review, height: usize) -> Vec<Line<'_>> {
 
     let mut lines = vec![Line::default(), Line::from(" Comments".bold())];
     for (location, (_, comment)) in locations.into_iter().zip(review.iter()) {
+        let room = columns.saturating_sub(width + 4);
         lines.push(Line::from(vec![
             Span::styled(format!("  {location:<width$}  "), theme::DIM),
-            Span::styled(comment.text.as_str(), theme::COMMENT),
+            Span::styled(start_of(&comment.text, room), theme::COMMENT),
         ]));
     }
     if shown < review.len() {
@@ -70,7 +74,7 @@ mod tests {
     }
 
     fn text(review: &Review, height: usize) -> Vec<String> {
-        lines(review, height).iter().map(Line::to_string).collect()
+        lines(review, height, 80).iter().map(Line::to_string).collect()
     }
 
     #[test]

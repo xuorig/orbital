@@ -8,9 +8,9 @@ Orbital is an early prototype. It has been used on macOS with Claude Code as the
 agent.
 
 <p align="center">
-  <img src="docs/screenshots/1-main.png" alt="Orbital's main page: changed files with their diffs nested under them, two review comments under the lines they are about, and the list of comments at the bottom" width="800">
+  <img src="docs/screenshots/5-pair-review.png" alt="A Rex window split in two: Claude Code on the left, summing up a change it made, and Orbital on the right, showing the changed files with three review comments under the lines they are about" width="100%">
   <br>
-  <sub>The main page: each changed file with its diff, comments under their lines, and the review so far at the bottom.</sub>
+  <sub>Claude Code on the left, and Orbital beside it with the changes and three review comments.</sub>
 </p>
 
 ## Install
@@ -90,9 +90,9 @@ switches to **since your last review**. The page is empty until the agent change
 something, and then shows only that.
 
 <p align="center">
-  <img src="docs/screenshots/3-since-review.png" alt="Orbital after a review was sent: only the agent's changes made in answer to the three comments are listed" width="680">
+  <img src="docs/screenshots/6-pair-sent.png" alt="Right after S: the review comments arrive in Claude Code's prompt, Claude makes its first fix, and Orbital shows only that fix, since the last review" width="100%">
   <br>
-  <sub>After sending three comments: only what the agent changed in answer.</sub>
+  <sub>After <code>S</code>: the comments arrive in Claude's prompt, and Orbital shows only what Claude changes in answer.</sub>
 </p>
 
 The other bases still list every change. There, a reviewed file is dimmed, has a `✓`
