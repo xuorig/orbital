@@ -1,38 +1,55 @@
 //! The app's state and what each command does to it. Nothing here draws:
 //! the `ui` module reads this state and renders it.
 
-mod open_file;
+mod place;
+mod rows;
+#[cfg(test)]
+mod tests;
 
 use std::path::PathBuf;
 
 use crate::agent::Agent;
 use crate::cursor::Cursor;
-use crate::git::{FileChange, Repo};
+use crate::git::{FileChange, FileDiff, Repo};
 use crate::keys::{Command, Edit, Motion};
-use crate::review::{Anchor, Comment, Review, comment_count};
+use crate::review::{Comment, Review, comment_count};
 
-pub use open_file::{CommentRow, Draft, OpenFile, ViewRow, anchor_of};
+use place::{Place, PlaceKind, find_place, follow, place_at, reanchor};
+use rows::{file_at, screen_rows};
+pub use rows::{CommentRow, Draft, FileView, RowKind, ViewRow};
 
 pub struct App {
     /// The directory orbital was started in.
     pub dir: PathBuf,
     /// The work tree that holds `dir`, when there is one.
     pub repo: Option<Repo>,
-    pub changes: Vec<FileChange>,
-    /// The selection in the file list.
-    pub files: Cursor,
-    /// The file whose diff is on screen. The file list shows when it's `None`.
-    pub open: Option<OpenFile>,
+    /// The changed files, sorted by path.
+    pub files: Vec<FileView>,
+    /// The file that has the screen to itself. The main page, which lists
+    /// every file, shows when it's `None`.
+    pub focus: Option<Focus>,
+    /// The comment being written, if one is.
+    pub draft: Option<Draft>,
     /// The comments written and not yet sent.
     pub review: Review,
     pub agent: Option<Agent>,
     /// What the last command has to say. The next command clears it.
     pub notice: Option<Notice>,
     pub should_quit: bool,
+    /// The selected row of the screen, and how far the screen is scrolled.
+    cursor: Cursor,
     /// The last command asked whether to quit and lose the unsent comments.
     confirming_quit: bool,
-    /// How many rows the list or diff has on screen, which sizes a half page.
-    body_height: usize,
+    /// How many rows of the screen show the page, which sizes a half page.
+    window_height: usize,
+}
+
+/// A file that has the screen to itself.
+pub struct Focus {
+    pub path: String,
+    /// How far the main page was scrolled when the file took the screen,
+    /// so that leaving the file finds the page as it was.
+    page_offset: usize,
 }
 
 pub enum Notice {
@@ -45,18 +62,35 @@ impl App {
         let mut app = Self {
             dir,
             repo: None,
-            changes: Vec::new(),
-            files: Cursor::default(),
-            open: None,
+            files: Vec::new(),
+            focus: None,
+            draft: None,
             review: Review::default(),
             agent,
             notice: None,
             should_quit: false,
+            cursor: Cursor::default(),
             confirming_quit: false,
-            body_height: 0,
+            window_height: 0,
         };
-        app.refresh();
+        app.reload();
         app
+    }
+
+    /// The rows of the screen: one file's diff when a file has the screen
+    /// to itself, and otherwise every file, with the diffs that are open.
+    pub fn rows(&self) -> Vec<ViewRow<'_>> {
+        let focus = self.focus.as_ref().map(|focus| focus.path.as_str());
+        screen_rows(&self.files, focus, &self.review, self.draft.as_ref())
+    }
+
+    pub fn cursor(&self) -> Cursor {
+        self.cursor
+    }
+
+    /// The file that has the screen to itself, if one does.
+    pub fn focused_file(&self) -> Option<&FileView> {
+        file_at(&self.files, &self.focus.as_ref()?.path)
     }
 
     pub fn handle(&mut self, command: Command) {
@@ -64,10 +98,9 @@ impl App {
         let confirming_quit = std::mem::take(&mut self.confirming_quit);
         match command {
             Command::Move(motion) => self.move_cursor(motion),
-            Command::Open if self.open.is_none() => self.open_diff(self.files.selected),
-            Command::Open => {}
-            Command::Back => self.open = None,
-            Command::Close if self.open.is_some() => self.open = None,
+            Command::Open => self.open_focus(),
+            Command::Back => self.close_focus(),
+            Command::Close if self.focus.is_some() => self.close_focus(),
             Command::Close if self.review.is_empty() || confirming_quit => self.should_quit = true,
             Command::Close => {
                 self.confirming_quit = true;
@@ -77,7 +110,10 @@ impl App {
                 ));
             }
             Command::Quit => self.should_quit = true,
-            Command::Refresh => self.refresh(),
+            Command::ToggleFold => self.toggle_fold(),
+            Command::NextFile => self.jump_file(1),
+            Command::PreviousFile => self.jump_file(-1),
+            Command::Refresh => self.reload(),
             Command::Comment => self.start_comment(),
             Command::DeleteComment => self.delete_comment(),
             Command::Send => self.send_review(),
@@ -86,15 +122,12 @@ impl App {
 
     /// Whether a comment is being written. Keys then go to [`App::edit`].
     pub fn is_editing(&self) -> bool {
-        self.open.as_ref().is_some_and(|open| open.draft.is_some())
+        self.draft.is_some()
     }
 
     /// Changes the comment being written, or finishes it.
     pub fn edit(&mut self, edit: Edit) {
-        let Some(open) = &mut self.open else {
-            return;
-        };
-        let Some(draft) = &mut open.draft else {
+        let Some(draft) = &mut self.draft else {
             return;
         };
         match edit {
@@ -111,23 +144,8 @@ impl App {
                 draft.text.truncate(before_word);
             }
             Edit::Clear => draft.text.clear(),
-            Edit::Cancel => {
-                let anchor = draft.anchor;
-                open.draft = None;
-                self.leave_comment_row(anchor);
-            }
-            Edit::Submit => {
-                let Some(Draft { anchor, quoted, text }) = open.draft.take() else {
-                    return;
-                };
-                let path = &open.change.path;
-                // Saving a comment with nothing in it removes the comment.
-                match text.trim() {
-                    "" => self.review.remove(path, anchor),
-                    text => self.review.set(path, Comment { anchor, quoted, text: text.to_string() }),
-                }
-                self.leave_comment_row(anchor);
-            }
+            Edit::Submit => self.finish_comment(true),
+            Edit::Cancel => self.finish_comment(false),
         }
     }
 
@@ -138,65 +156,161 @@ impl App {
         }
     }
 
-    /// Records how many rows the list or diff has on screen, and scrolls so
-    /// that the selected row is one of them.
-    pub fn set_body_height(&mut self, height: usize) {
-        self.body_height = height;
-        let len = self.row_count();
-        let cursor = self.cursor();
-        // The list may have become shorter than where the selection was.
-        cursor.move_to(cursor.selected, len);
-        cursor.fit(height, len);
+    /// Records what the screen was drawn with: how many of its rows show
+    /// the page, and how far the page is scrolled to keep the selected row
+    /// among them.
+    pub fn set_window(&mut self, height: usize, offset: usize) {
+        self.window_height = height;
+        self.cursor.offset = offset;
     }
 
-    /// Reads the changes again. The selection stays on the same file when
-    /// that file is still changed, and an open diff is reloaded.
-    pub fn refresh(&mut self) {
-        self.notice = None;
+    /// Reads the changed files and their diffs again. Any notice stays in
+    /// place unless the reading fails.
+    pub fn reload(&mut self) {
         if self.repo.is_none() {
             self.repo = Repo::discover(&self.dir).ok();
         }
         let Some(repo) = &self.repo else {
             return;
         };
-
-        let selected = self.changes.get(self.files.selected).map(|change| change.path.clone());
         match repo.changes() {
-            Ok(changes) => self.changes = changes,
-            Err(err) => return self.error(err),
-        }
-        let row = selected
-            .and_then(|path| self.changes.iter().position(|change| change.path == path))
-            .unwrap_or(self.files.selected);
-        self.files.move_to(row, self.changes.len());
-
-        // An open file that is no longer changed has no diff to show, so the
-        // file list takes its place.
-        if let Some(open) = self.open.take() {
-            if let Some(index) = self.changes.iter().position(|c| c.path == open.change.path) {
-                self.open_diff(index);
-            }
-            if let Some(reloaded) = &mut self.open {
-                reloaded.cursor = open.cursor;
-            }
-        }
-    }
-
-    /// Loads the diff of the file at `index` in the list and shows it.
-    fn open_diff(&mut self, index: usize) {
-        let (Some(repo), Some(change)) = (&self.repo, self.changes.get(index)) else {
-            return;
-        };
-        match repo.diff(change) {
-            Ok(diff) => self.open = Some(OpenFile::new(change.clone(), diff)),
+            Ok(changes) => self.replace_files(changes),
             Err(err) => self.error(err),
         }
     }
 
+    pub fn error(&mut self, error: impl std::fmt::Display) {
+        self.notice = Some(Notice::Error(format!("{error:#}")));
+    }
+
+    /// Takes a new reading of the changed files in place of the last one.
+    /// What can carry over does: which diffs are open, and the comments,
+    /// the comment being written and the cursor, which move with their
+    /// lines.
+    fn replace_files(&mut self, changes: Vec<(FileChange, FileDiff)>) {
+        let place = self.selected_place();
+
+        let mut old = std::mem::take(&mut self.files);
+        let mut files: Vec<FileView> = changes
+            .into_iter()
+            .map(|(change, diff)| {
+                let fold = file_at(&old, &change.path).and_then(|file| file.fold);
+                FileView { fold, ..FileView::new(change, diff) }
+            })
+            .collect();
+        // A file that is no longer changed stays as it was while a comment
+        // is being written on it, so that the words have somewhere to be.
+        if let Some(draft) = &self.draft
+            && file_at(&files, &draft.path).is_none()
+            && let Some(index) = old.iter().position(|file| file.path() == draft.path)
+        {
+            files.push(old.swap_remove(index));
+            files.sort_by(|a, b| a.path().cmp(b.path()));
+        }
+        self.files = files;
+
+        let mut moves = Vec::new();
+        for file in &self.files {
+            moves.extend(reanchor(file, &mut self.review, self.draft.as_mut()));
+        }
+
+        // A file that has the screen but is no longer changed has no diff
+        // to show, so the main page takes its place.
+        if let Some(focus) = &self.focus
+            && self.focused_file().is_none()
+        {
+            let message = format!("{} has no changes any more.", focus.path);
+            self.focus = None;
+            self.info(message);
+        }
+
+        if let Some(place) = place {
+            self.select_in_place(&follow(place, &self.files, &moves));
+        }
+    }
+
+    /// Gives the screen to the file the cursor is on, with the cursor on
+    /// the same line there when the main page showed the file's diff.
+    fn open_focus(&mut self) {
+        if self.focus.is_some() {
+            return;
+        }
+        let Some(place) = self.selected_place() else {
+            return;
+        };
+        let path = place.path.clone();
+        self.focus = Some(Focus { path, page_offset: self.cursor.offset });
+        self.select_in_place(&place);
+    }
+
+    /// Returns to the main page, with the cursor on the line it was on, or
+    /// on the file's name when the main page doesn't show the file's diff.
+    fn close_focus(&mut self) {
+        if self.focus.is_none() {
+            return;
+        }
+        let place = self.selected_place();
+        let Some(Focus { path, page_offset }) = self.focus.take() else {
+            return;
+        };
+        self.cursor.offset = page_offset;
+        self.select(&place.unwrap_or(Place { path, kind: PlaceKind::File }));
+    }
+
+    /// Opens or closes the diff under the file the cursor is on.
+    fn toggle_fold(&mut self) {
+        if self.focus.is_some() {
+            return;
+        }
+        let Some(Place { path, .. }) = self.selected_place() else {
+            return;
+        };
+        let Some(file) = self.files.iter_mut().find(|file| file.path() == path) else {
+            return;
+        };
+        file.fold = Some(!file.is_open());
+        self.select(&Place { path, kind: PlaceKind::File });
+    }
+
+    /// Moves to the next file, or with -1 to the one before. On the main
+    /// page the cursor goes to the file's name. A file that has the screen
+    /// hands it to its neighbor.
+    fn jump_file(&mut self, direction: isize) {
+        let (current, on_name) = match &self.focus {
+            Some(focus) => (Some(focus.path.clone()), false),
+            None => {
+                let place = self.selected_place();
+                let on_name = place.as_ref().is_some_and(|place| place.kind == PlaceKind::File);
+                (place.map(|place| place.path), on_name)
+            }
+        };
+        let index = current.and_then(|path| self.files.iter().position(|file| file.path() == path));
+        let Some(index) = index else {
+            return;
+        };
+        // Going back from inside a diff on the main page stops at the name
+        // of that diff's file before it moves on to the file above.
+        let target = match direction {
+            -1 if self.focus.is_none() && !on_name => Some(index),
+            direction => index.checked_add_signed(direction),
+        };
+        let Some(file) = target.and_then(|target| self.files.get(target)) else {
+            return;
+        };
+        let path = file.path().to_string();
+        match &mut self.focus {
+            Some(focus) => {
+                focus.path = path;
+                self.cursor = Cursor::default();
+            }
+            None => self.select(&Place { path, kind: PlaceKind::File }),
+        }
+    }
+
     fn move_cursor(&mut self, motion: Motion) {
-        let half_page = (self.body_height / 2).max(1) as isize;
-        let len = self.row_count();
-        let cursor = self.cursor();
+        let half_page = (self.window_height / 2).max(1) as isize;
+        let len = self.rows().len();
+        let cursor = &mut self.cursor;
         match motion {
             Motion::Down => cursor.move_by(1, len),
             Motion::Up => cursor.move_by(-1, len),
@@ -210,75 +324,54 @@ impl App {
     /// Starts a comment on the selected line, or opens the one already
     /// there for editing.
     fn start_comment(&mut self) {
-        let Some(open) = &mut self.open else {
-            return self.info("Open a file to comment on one of its lines.");
+        let line = self.selected_place().and_then(|place| Some((place.kind.anchor()?, place)));
+        let Some((anchor, Place { path, kind })) = line else {
+            return self.info("Move to a line of a diff to comment on it.");
         };
-        let path = &open.change.path;
-        let target = match open.rows(&self.review).get(open.cursor.selected) {
-            Some(ViewRow::Line(line)) => anchor_of(line).map(|anchor| (anchor, line.text.clone())),
-            Some(ViewRow::Comment(row)) => self
-                .review
-                .get(path, row.anchor)
-                .map(|comment| (comment.anchor, comment.quoted.clone())),
-            Some(ViewRow::Hunk(_)) | None => None,
+        let existing = self.review.get(&path, anchor);
+        let text = existing.map(|comment| comment.text.clone()).unwrap_or_default();
+        // A comment written from a line quotes the line as it is now.
+        let quoted = match kind {
+            PlaceKind::Line(_, text) => text,
+            _ => existing.map(|comment| comment.quoted.clone()).unwrap_or_default(),
         };
-        let Some((anchor, quoted)) = target else {
-            return self.info("Move to a line to comment on it.");
-        };
-        let text = self
-            .review
-            .get(path, anchor)
-            .map(|comment| comment.text.clone())
-            .unwrap_or_default();
-        open.draft = Some(Draft { anchor, quoted, text });
+        let draft_row = Place { path: path.clone(), kind: PlaceKind::Comment(anchor) };
+        self.draft = Some(Draft { path, anchor, quoted, text });
+        self.select(&draft_row);
+    }
 
-        // Select the draft's row, so that it scrolls into view.
-        let rows = open.rows(&self.review);
-        let draft_row = rows
-            .iter()
-            .position(|row| matches!(row, ViewRow::Comment(comment) if comment.editing));
-        let len = rows.len();
-        if let Some(draft_row) = draft_row {
-            open.cursor.move_to(draft_row, len);
+    /// Stops writing the comment, and keeps what was written if `save`.
+    /// The cursor stays on the comment, or returns to its line when there
+    /// is no comment to be on.
+    fn finish_comment(&mut self, save: bool) {
+        let Some(Draft { path, anchor, quoted, text }) = self.draft.take() else {
+            return;
+        };
+        if save {
+            // Saving a comment with nothing in it removes the comment.
+            match text.trim() {
+                "" => self.review.remove(&path, anchor),
+                text => {
+                    let comment = Comment { anchor, quoted, text: text.to_string() };
+                    self.review.set(&path, comment);
+                }
+            }
         }
+        self.select(&Place { path, kind: PlaceKind::Comment(anchor) });
     }
 
     /// Removes the comment on the selected line.
     fn delete_comment(&mut self) {
-        let Some(open) = &self.open else {
-            return;
-        };
-        let path = &open.change.path;
-        let (anchor, on_comment_row) = match open.rows(&self.review).get(open.cursor.selected) {
-            Some(ViewRow::Line(line)) => (anchor_of(line), false),
-            Some(ViewRow::Comment(row)) => (Some(row.anchor), true),
-            Some(ViewRow::Hunk(_)) | None => (None, false),
-        };
-        let Some(anchor) = anchor.filter(|anchor| self.review.get(path, *anchor).is_some()) else {
+        let commented = self.selected_place().and_then(|place| {
+            let anchor = place.kind.anchor()?;
+            self.review.get(&place.path, anchor)?;
+            Some((anchor, place))
+        });
+        let Some((anchor, place)) = commented else {
             return self.info("There is no comment on this line.");
         };
-        self.review.remove(path, anchor);
-        if on_comment_row {
-            self.leave_comment_row(anchor);
-        }
-    }
-
-    /// Called with the cursor on the row of the comment at `anchor`, after
-    /// that comment was saved, cancelled or removed. If its row is gone, the
-    /// cursor steps back to the line the comment was about.
-    fn leave_comment_row(&mut self, anchor: Anchor) {
-        let Some(open) = &mut self.open else {
-            return;
-        };
-        let rows = open.rows(&self.review);
-        let still_there = matches!(
-            rows.get(open.cursor.selected),
-            Some(ViewRow::Comment(row)) if row.anchor == anchor
-        );
-        let len = rows.len();
-        if !still_there {
-            open.cursor.move_to(open.cursor.selected.saturating_sub(1), len);
-        }
+        self.review.remove(&place.path, anchor);
+        self.select(&place);
     }
 
     /// Sends the review to the agent as a message. The comments are done
@@ -288,6 +381,7 @@ impl App {
         if count == 0 {
             return self.info("There are no comments to send. Press c on a line to write one.");
         }
+        let place = self.selected_place();
         let Some(agent) = &mut self.agent else {
             return self.error("There is no agent pane to send to: start orbital with --agent-block.");
         };
@@ -297,211 +391,37 @@ impl App {
         let agent = agent.program().unwrap_or("the agent").to_string();
         self.review.clear();
         self.info(format!("Sent {} to {agent}.", comment_count(count)));
-    }
-
-    /// How many rows the current screen has.
-    fn row_count(&self) -> usize {
-        match &self.open {
-            Some(open) => open.rows(&self.review).len(),
-            None => self.changes.len(),
+        if let Some(place) = place {
+            self.select_in_place(&place);
         }
     }
 
-    /// The current screen's cursor.
-    fn cursor(&mut self) -> &mut Cursor {
-        match &mut self.open {
-            Some(open) => &mut open.cursor,
-            None => &mut self.files,
-        }
+    /// What the selected row shows.
+    fn selected_place(&self) -> Option<Place> {
+        place_at(&self.rows(), self.cursor.selected)
+    }
+
+    /// Moves the cursor to the row that shows `place`, or to what stands in
+    /// for it. The screen then scrolls only as far as it must to show that
+    /// row.
+    fn select(&mut self, place: &Place) {
+        let rows = self.rows();
+        let row = find_place(&rows, place).unwrap_or(self.cursor.selected);
+        let len = rows.len();
+        self.cursor.move_to(row, len);
+    }
+
+    /// Moves the cursor to the row that shows `place`, and scrolls so that
+    /// the row is as far down the screen as the cursor was. This is for
+    /// when rows above the cursor may have come or gone, which would
+    /// otherwise make the row jump.
+    fn select_in_place(&mut self, place: &Place) {
+        let screen_row = self.cursor.selected.saturating_sub(self.cursor.offset);
+        self.select(place);
+        self.cursor.offset = self.cursor.selected.saturating_sub(screen_row);
     }
 
     fn info(&mut self, message: impl Into<String>) {
         self.notice = Some(Notice::Info(message.into()));
-    }
-
-    fn error(&mut self, error: impl std::fmt::Display) {
-        self.notice = Some(Notice::Error(format!("{error:#}")));
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::git::{Status, parse_diff};
-    use crate::review::Side;
-
-    const DIFF: &str = "\
-@@ -1,3 +1,3 @@
- first
--second
-+SECOND
- third
-";
-
-    /// An app with one file's diff open, as if `enter` was pressed on it.
-    fn app_with_open_diff() -> App {
-        let mut app = App::new(PathBuf::from("/nonexistent/orbital-test"), None);
-        let change = FileChange {
-            path: "a.rs".to_string(),
-            old_path: None,
-            status: Status::Modified,
-        };
-        app.open = Some(OpenFile::new(change, parse_diff(DIFF)));
-        app
-    }
-
-    fn type_text(app: &mut App, text: &str) {
-        for character in text.chars() {
-            app.edit(Edit::Insert(character));
-        }
-    }
-
-    fn selected(app: &App) -> usize {
-        app.open.as_ref().unwrap().cursor.selected
-    }
-
-    /// The kinds of the rows on screen: h for a hunk, l for a line, c for a
-    /// comment and e for the comment being edited.
-    fn row_kinds(app: &App) -> String {
-        let rows = app.open.as_ref().unwrap().rows(&app.review);
-        rows.iter()
-            .map(|row| match row {
-                ViewRow::Hunk(_) => 'h',
-                ViewRow::Line(_) => 'l',
-                ViewRow::Comment(comment) if comment.editing => 'e',
-                ViewRow::Comment(_) => 'c',
-            })
-            .collect()
-    }
-
-    #[test]
-    fn a_comment_is_saved_under_its_line() {
-        let mut app = app_with_open_diff();
-        app.handle(Command::Move(Motion::Down));
-        app.handle(Command::Move(Motion::Down));
-        app.handle(Command::Comment);
-        assert!(app.is_editing());
-        assert_eq!(row_kinds(&app), "hllell");
-        assert_eq!(selected(&app), 3);
-
-        type_text(&mut app, "  Why?  ");
-        app.edit(Edit::Submit);
-        assert!(!app.is_editing());
-        assert_eq!(row_kinds(&app), "hllcll");
-        assert_eq!(selected(&app), 3);
-
-        // The second row of the hunk is the removed line, old line 2.
-        let anchor = Anchor { line: 2, side: Side::Old };
-        let comment = app.review.get("a.rs", anchor).unwrap();
-        assert_eq!((comment.text.as_str(), comment.quoted.as_str()), ("Why?", "second"));
-    }
-
-    #[test]
-    fn cancelling_a_new_comment_returns_to_the_line() {
-        let mut app = app_with_open_diff();
-        app.handle(Command::Move(Motion::Down));
-        app.handle(Command::Comment);
-        type_text(&mut app, "never mind");
-        app.edit(Edit::Cancel);
-        assert_eq!(row_kinds(&app), "hllll");
-        assert_eq!(selected(&app), 1);
-        assert!(app.review.is_empty());
-    }
-
-    #[test]
-    fn a_comment_can_be_edited_and_emptied() {
-        let mut app = app_with_open_diff();
-        app.handle(Command::Move(Motion::Down));
-        app.handle(Command::Comment);
-        type_text(&mut app, "one two");
-        app.edit(Edit::Submit);
-
-        // From the comment's own row, c edits it.
-        app.handle(Command::Comment);
-        app.edit(Edit::DeleteWord);
-        type_text(&mut app, "three");
-        app.edit(Edit::Submit);
-        let anchor = Anchor { line: 1, side: Side::New };
-        assert_eq!(app.review.get("a.rs", anchor).unwrap().text, "one three");
-
-        // Saving it empty removes it, and the cursor returns to the line.
-        app.handle(Command::Comment);
-        app.edit(Edit::Clear);
-        app.edit(Edit::Submit);
-        assert!(app.review.is_empty());
-        assert_eq!(selected(&app), 1);
-    }
-
-    #[test]
-    fn x_deletes_from_the_line_or_from_the_comment() {
-        let mut app = app_with_open_diff();
-        app.handle(Command::Move(Motion::Down));
-        app.handle(Command::Comment);
-        type_text(&mut app, "first");
-        app.edit(Edit::Submit);
-        assert_eq!(selected(&app), 2);
-        app.handle(Command::DeleteComment);
-        assert_eq!((row_kinds(&app).as_str(), selected(&app)), ("hllll", 1));
-
-        app.handle(Command::Comment);
-        type_text(&mut app, "again");
-        app.edit(Edit::Submit);
-        app.handle(Command::Move(Motion::Up));
-        app.handle(Command::DeleteComment);
-        assert_eq!((row_kinds(&app).as_str(), selected(&app)), ("hllll", 1));
-        assert!(app.review.is_empty());
-    }
-
-    #[test]
-    fn a_hunk_header_takes_no_comment() {
-        let mut app = app_with_open_diff();
-        app.handle(Command::Comment);
-        assert!(!app.is_editing());
-        assert!(matches!(app.notice, Some(Notice::Info(_))));
-    }
-
-    #[test]
-    fn a_comment_whose_line_left_the_diff_is_shown_first() {
-        let mut app = app_with_open_diff();
-        let anchor = Anchor { line: 40, side: Side::New };
-        app.review.set("a.rs", Comment { anchor, quoted: String::new(), text: "stale".into() });
-        assert_eq!(row_kinds(&app), "chllll");
-
-        let rows = app.open.as_ref().unwrap().rows(&app.review);
-        assert!(matches!(&rows[0], ViewRow::Comment(row) if row.detached));
-    }
-
-    #[test]
-    fn quitting_with_unsent_comments_asks_first() {
-        let mut app = app_with_open_diff();
-        app.handle(Command::Move(Motion::Down));
-        app.handle(Command::Comment);
-        type_text(&mut app, "keep me");
-        app.edit(Edit::Submit);
-
-        app.handle(Command::Close);
-        assert!(app.open.is_none() && !app.should_quit);
-        app.handle(Command::Close);
-        assert!(!app.should_quit);
-        app.handle(Command::Move(Motion::Down));
-        app.handle(Command::Close);
-        assert!(!app.should_quit);
-        app.handle(Command::Close);
-        assert!(app.should_quit);
-    }
-
-    #[test]
-    fn sending_needs_comments_and_an_agent() {
-        let mut app = app_with_open_diff();
-        app.handle(Command::Send);
-        assert!(matches!(app.notice, Some(Notice::Info(_))));
-
-        app.handle(Command::Move(Motion::Down));
-        app.handle(Command::Comment);
-        type_text(&mut app, "hello");
-        app.edit(Edit::Submit);
-        app.handle(Command::Send);
-        assert!(matches!(app.notice, Some(Notice::Error(_))));
-        assert_eq!(app.review.len(), 1);
     }
 }

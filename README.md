@@ -29,25 +29,35 @@ Focus the pane your agent runs in and press the key. Orbital opens to its right,
 the agent's directory, and lists every file that differs from the last commit:
 staged, unstaged and untracked.
 
-| Key | In the file list | In a diff |
-|---|---|---|
-| `j` / `k` | Move | Move |
-| `gg` / `G` | Top / bottom | Top / bottom |
-| `ctrl+d` / `ctrl+u` | Half a page | Half a page |
-| `enter` | Open the file's diff | |
-| `c` | | Comment on the line, or edit its comment |
-| `x` | | Delete the line's comment |
-| `S` | Send the review | Send the review |
-| `r` | Read the changes again | Read the changes again |
-| `q` | Quit | Back to the file list |
+A file with a small diff shows the diff right under its name, so a few small
+changes can be reviewed without leaving the page. A larger diff starts closed;
+`tab` opens it in place, and `enter` gives the file the whole screen.
+
+| Key | What it does |
+|---|---|
+| `j` / `k` | Move down / up |
+| `gg` / `G` | Go to the top / bottom |
+| `ctrl+d` / `ctrl+u` | Move half a page |
+| `]` / `[` | Go to the next / previous file |
+| `tab` or `za` | Open or close the file's diff on the main page |
+| `enter` | Give the file the whole screen |
+| `c` | Comment on the line, or edit its comment |
+| `x` | Delete the line's comment |
+| `S` | Send the review |
+| `r` | Read the changes again |
+| `q` | Go back to the main page, or quit from it |
 
 While you write a comment, `enter` saves it and `esc` cancels.
 
 `S` pastes your comments into the agent's prompt and submits them. Each comment
 goes with its file, its line number and the line it is about.
 
+The files and their diffs update on their own as files change. A comment moves
+with the line it is about; if that line is rewritten, the comment is shown above
+the diff instead.
+
 Comments are kept in memory until you send them, so quitting loses any you haven't
-sent. The list of changes updates only when you press `r`.
+sent.
 
 ## Develop
 
@@ -64,8 +74,11 @@ The code is a Cargo workspace:
 - `src/git` reads the changes by running `git`. It knows nothing about the terminal.
 - `src/review.rs` holds the comments and words the message sent to the agent.
 - `src/ui` draws, and decides nothing.
-- `src/app.rs` holds the state, and `src/keys.rs` turns key presses into commands.
+- `src/app.rs` holds the state, `src/app/rows.rs` lays out the rows of a screen,
+  `src/app/place.rs` keeps the cursor and the comments on their lines as rows
+  change, and `src/keys.rs` turns key presses into commands.
 - `src/agent.rs` is the connection to the agent's pane.
+- `src/watch.rs` notices when files change on disk.
 - `crates/rex` is a small blocking client for the Rex server's control API.
 
 ```sh

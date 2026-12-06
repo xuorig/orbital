@@ -1,4 +1,4 @@
-//! The comments waiting to be sent, listed under the file list.
+//! The comments waiting to be sent, listed under the files on the main page.
 
 use ratatui::Frame;
 use ratatui::layout::Rect;
@@ -13,13 +13,13 @@ use crate::review::{Review, location};
 const HEADING_ROWS: usize = 2;
 
 /// How many rows the summary takes of the `available` ones: none without
-/// comments, and never more than half, so the file list keeps its share.
+/// comments, and never more than a third, so the files keep most of them.
 pub fn height(review: &Review, available: u16) -> u16 {
     if review.is_empty() {
         return 0;
     }
     let wanted = HEADING_ROWS + review.len();
-    wanted.min(available as usize / 2) as u16
+    wanted.min(available as usize / 3) as u16
 }
 
 pub fn render(frame: &mut Frame, area: Rect, review: &Review) {
@@ -79,9 +79,9 @@ mod tests {
     }
 
     #[test]
-    fn takes_a_row_per_comment_up_to_half_the_screen() {
+    fn takes_a_row_per_comment_up_to_a_third_of_the_screen() {
         assert_eq!(height(&review_of(3), 40), 5);
-        assert_eq!(height(&review_of(30), 40), 20);
+        assert_eq!(height(&review_of(30), 40), 13);
     }
 
     #[test]

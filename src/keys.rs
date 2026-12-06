@@ -6,12 +6,16 @@ use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Command {
     Move(Motion),
-    /// Open the selected file's diff.
+    /// Give the screen to the selected file's diff.
     Open,
-    /// Go back to the file list.
+    /// Go back to the main page.
     Back,
-    /// Leave the current screen. Leaving the file list quits.
+    /// Leave the current screen. Leaving the main page quits.
     Close,
+    /// Show or hide the selected file's diff on the main page.
+    ToggleFold,
+    NextFile,
+    PreviousFile,
     Refresh,
     /// Write a comment on the selected line, or edit the one there.
     Comment,
@@ -44,16 +48,16 @@ pub enum Motion {
     Bottom,
 }
 
-/// Turns key presses into commands. It remembers a `g` so that a second
-/// one completes `gg`.
+/// Turns key presses into commands. It remembers the first key of the
+/// two-key commands, `gg` and `za`.
 #[derive(Default)]
 pub struct Keymap {
-    pending_g: bool,
+    pending: Option<char>,
 }
 
 impl Keymap {
     pub fn command(&mut self, key: KeyEvent) -> Option<Command> {
-        let after_g = std::mem::take(&mut self.pending_g);
+        let pending = self.pending.take();
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
 
         let command = match key.code {
@@ -64,12 +68,16 @@ impl Keymap {
 
             KeyCode::Char('j') | KeyCode::Down => Command::Move(Motion::Down),
             KeyCode::Char('k') | KeyCode::Up => Command::Move(Motion::Up),
-            KeyCode::Char('g') if after_g => Command::Move(Motion::Top),
-            KeyCode::Char('g') => {
-                self.pending_g = true;
+            KeyCode::Char('g') if pending == Some('g') => Command::Move(Motion::Top),
+            KeyCode::Char('a') if pending == Some('z') => Command::ToggleFold,
+            KeyCode::Char(first @ ('g' | 'z')) => {
+                self.pending = Some(first);
                 return None;
             }
             KeyCode::Char('G') => Command::Move(Motion::Bottom),
+            KeyCode::Tab => Command::ToggleFold,
+            KeyCode::Char(']') => Command::NextFile,
+            KeyCode::Char('[') => Command::PreviousFile,
 
             KeyCode::Enter | KeyCode::Char('l') | KeyCode::Right => Command::Open,
             KeyCode::Esc | KeyCode::Char('h') | KeyCode::Left => Command::Back,
@@ -126,6 +134,20 @@ mod tests {
         assert_eq!(press(&mut keymap, 'g'), None);
         assert_eq!(press(&mut keymap, 'j'), Some(Command::Move(Motion::Down)));
         assert_eq!(press(&mut keymap, 'g'), None);
+    }
+
+    #[test]
+    fn za_and_tab_fold() {
+        let mut keymap = Keymap::default();
+        assert_eq!(press(&mut keymap, 'z'), None);
+        assert_eq!(press(&mut keymap, 'a'), Some(Command::ToggleFold));
+        assert_eq!(press(&mut keymap, 'a'), None);
+        let tab = KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE);
+        assert_eq!(keymap.command(tab), Some(Command::ToggleFold));
+        // A g doesn't complete a z.
+        assert_eq!(press(&mut keymap, 'z'), None);
+        assert_eq!(press(&mut keymap, 'g'), None);
+        assert_eq!(press(&mut keymap, 'g'), Some(Command::Move(Motion::Top)));
     }
 
     #[test]

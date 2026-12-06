@@ -39,8 +39,8 @@ const PROTOCOL: &str = "rex.control.v1";
 /// its messages to this revision's shapes, or to an older one both sides speak.
 const API_REVISION: u32 = 19;
 
-/// How long a call waits for its response unless [`Client::set_timeout`] changes it.
-const DEFAULT_TIMEOUT: Duration = Duration::from_secs(10);
+/// How long a call waits for its response, and a write for room to send.
+const TIMEOUT: Duration = Duration::from_secs(10);
 
 /// What the connecting program is, which Rex shows to people in client lists.
 #[derive(Debug, Clone)]
@@ -101,9 +101,7 @@ pub struct Client {
     socket: WebSocket<UnixStream>,
     next_id: u64,
     events: VecDeque<Event>,
-    timeout: Duration,
     api_revision: u32,
-    client_id: Option<String>,
 }
 
 impl Client {
@@ -113,14 +111,14 @@ impl Client {
     }
 
     /// Connects to the server at `endpoint` and exchanges the hello and welcome.
-    pub fn connect_to(endpoint: &Endpoint, info: ClientInfo) -> Result<Self, Error> {
+    fn connect_to(endpoint: &Endpoint, info: ClientInfo) -> Result<Self, Error> {
         let Endpoint::Unix(path) = endpoint;
         let stream = UnixStream::connect(path).map_err(|source| Error::Connect {
             path: path.clone(),
             source,
         })?;
-        stream.set_read_timeout(Some(DEFAULT_TIMEOUT))?;
-        stream.set_write_timeout(Some(DEFAULT_TIMEOUT))?;
+        stream.set_read_timeout(Some(TIMEOUT))?;
+        stream.set_write_timeout(Some(TIMEOUT))?;
 
         // Over a Unix socket any host name works in the URL.
         let mut request = "ws://localhost/api/control"
@@ -136,9 +134,7 @@ impl Client {
             socket,
             next_id: 1,
             events: VecDeque::new(),
-            timeout: DEFAULT_TIMEOUT,
             api_revision: 0,
-            client_id: None,
         };
         client.send(&json!({
             "type": "hello",
@@ -150,7 +146,6 @@ impl Client {
         match client.read()? {
             ServerMessage::Welcome(welcome) if welcome.protocol == PROTOCOL => {
                 client.api_revision = welcome.api_revision;
-                client.client_id = welcome.client.map(|c| c.id);
                 Ok(client)
             }
             ServerMessage::Welcome(welcome) => Err(Error::Protocol(format!(
@@ -166,16 +161,6 @@ impl Client {
         self.api_revision
     }
 
-    /// This connection's client ID, as other clients see it.
-    pub fn client_id(&self) -> Option<&str> {
-        self.client_id.as_deref()
-    }
-
-    /// Sets how long a call waits for its response.
-    pub fn set_timeout(&mut self, timeout: Duration) {
-        self.timeout = timeout;
-    }
-
     /// Calls `method` with `payload` as its arguments and returns its result.
     /// Pass [`Value::Null`] for a method that takes no arguments.
     pub fn call(&mut self, method: &str, payload: Value) -> Result<Value, Error> {
@@ -186,7 +171,7 @@ impl Client {
         if !payload.is_null() {
             request["payload"] = payload;
         }
-        self.set_read_timeout(Some(self.timeout))?;
+        self.set_read_timeout(Some(TIMEOUT))?;
         self.send(&request)?;
 
         loop {
@@ -212,12 +197,12 @@ impl Client {
 
     /// Attaches the connection to a session, so that it can use the session
     /// and receives its events. Returns the session's current view.
-    pub fn attach(&mut self, session_id: &str) -> Result<Value, Error> {
+    fn attach(&mut self, session_id: &str) -> Result<Value, Error> {
         self.call("session.attach", json!({ "session_id": session_id }))
     }
 
     /// Finds the session that holds the block with this full ID.
-    pub fn session_of_block(&mut self, block_id: &str) -> Result<String, Error> {
+    fn session_of_block(&mut self, block_id: &str) -> Result<String, Error> {
         // A full block ID, looked up as a session, names the session that holds it.
         let reply = self.call(
             "target.resolve",
@@ -366,13 +351,6 @@ struct Welcome {
     protocol: String,
     #[serde(default)]
     api_revision: u32,
-    #[serde(default)]
-    client: Option<WelcomeClient>,
-}
-
-#[derive(Debug, Deserialize)]
-struct WelcomeClient {
-    id: String,
 }
 
 #[derive(Debug, Deserialize)]
@@ -433,7 +411,6 @@ mod tests {
         };
         assert_eq!(welcome.protocol, "rex.control.v1");
         assert_eq!(welcome.api_revision, 19);
-        assert_eq!(welcome.client.unwrap().id, "client:abc");
     }
 
     #[test]

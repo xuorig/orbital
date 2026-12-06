@@ -4,7 +4,7 @@
 use ratatui::style::{Color, Style};
 use ratatui::text::Span;
 
-use crate::git::Status;
+use crate::git::{FileChange, FileDiff, Status};
 
 pub const DIM: Style = Style::new().fg(Color::DarkGray);
 pub const KEY: Style = Style::new().fg(Color::Cyan);
@@ -25,6 +25,25 @@ pub fn status(status: Status) -> Span<'static> {
         Status::Conflicted => ("U", Color::Magenta),
     };
     Span::styled(letter, Style::new().fg(color))
+}
+
+/// The path a renamed file had before, with an arrow to lead to its new one.
+pub fn renamed_from(change: &FileChange) -> Option<Span<'static>> {
+    let old_path = change.old_path.as_ref()?;
+    Some(Span::styled(format!("{old_path} → "), DIM))
+}
+
+/// How many lines a diff adds and removes, as `+3 -1`. Nothing for a diff
+/// with no lines.
+pub fn line_counts(diff: &FileDiff) -> Vec<Span<'static>> {
+    if diff.hunks.is_empty() {
+        return Vec::new();
+    }
+    let (added, removed) = diff.line_counts();
+    vec![
+        Span::styled(format!("  +{added}"), ADDED),
+        Span::styled(format!(" -{removed}"), REMOVED),
+    ]
 }
 
 /// The first column of a row: a bar on the selected row.

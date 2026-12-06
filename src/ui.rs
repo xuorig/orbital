@@ -2,8 +2,8 @@
 //! nothing else: what a key does lives in `app`, and what changed in `git`.
 
 mod comment_summary;
-mod diff_view;
-mod file_list;
+mod rows;
+mod screen;
 mod theme;
 
 use std::path::Path;
@@ -28,41 +28,47 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
     ])
     .areas(frame.area());
 
-    // The file list shares its screen with a summary of the comments, which
+    let view = &*app;
+    let screen = screen::of(view);
+    let rows = view.rows();
+
+    // The main page shares the screen with a summary of the comments, which
     // sits right under the last file.
-    let (body, summary) = match app.open {
+    let (body, summary) = match view.focus {
         Some(_) => (body, Rect::default()),
         None => {
-            let summary_height = comment_summary::height(&app.review, body.height);
-            // An empty list still needs two rows, to say that it is empty.
-            let list_height = app.changes.len().max(2).min((body.height - summary_height) as usize);
-            let [list, summary, _] = Layout::vertical([
-                Constraint::Length(list_height as u16),
+            let summary_height = comment_summary::height(&view.review, body.height);
+            // A page with nothing on it still needs two rows, to say so.
+            let wanted = rows.len().max(2);
+            let page_height = wanted.min((body.height - summary_height) as usize);
+            let [page, summary, _] = Layout::vertical([
+                Constraint::Length(page_height as u16),
                 Constraint::Length(summary_height),
                 Constraint::Min(0),
             ])
             .areas(body);
-            (list, summary)
+            (page, summary)
         }
     };
 
-    // Scrolling depends on how tall the body is, which is only known here.
-    app.set_body_height(body.height as usize);
-    let app = &*app;
+    // How far to scroll depends on how tall the body is, which is only
+    // known here.
+    let height = body.height as usize;
+    let mut cursor = view.cursor();
+    cursor.fit(height, rows.len());
 
-    let (title, hints) = match &app.open {
-        Some(open) => {
-            diff_view::render(frame, body, open, &app.review);
-            (diff_view::title(open), diff_view::hints(open))
-        }
-        None => {
-            file_list::render(frame, body, app);
-            comment_summary::render(frame, summary, &app.review);
-            (file_list::title(app), file_list::HINTS)
-        }
-    };
-    draw_header(frame, header, title, app);
-    draw_footer(frame, footer, hints, app.notice.as_ref());
+    if rows.is_empty() {
+        draw_message(frame, body, screen.empty_message);
+    } else {
+        rows::render(frame, body, &rows, cursor, screen.indent, &view.review);
+    }
+    if view.focus.is_none() {
+        comment_summary::render(frame, summary, &view.review);
+    }
+    draw_header(frame, header, screen.title, view);
+    draw_footer(frame, footer, screen.hints, view.notice.as_ref());
+
+    app.set_window(height, cursor.offset);
 }
 
 /// The screen's title on the left. On the right, how many comments are

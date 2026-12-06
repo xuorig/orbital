@@ -9,7 +9,8 @@
 //! - `app` holds the state between them, and `keys` turns key presses into
 //!   the commands that change it.
 //!
-//! `agent` is the connection to the agent's pane in Rex.
+//! `agent` is the connection to the agent's pane in Rex, and `watch` notices
+//! when files change on disk.
 
 mod agent;
 mod app;
@@ -18,21 +19,26 @@ mod git;
 mod keys;
 mod review;
 mod ui;
+mod watch;
 
+use std::path::Path;
+use std::sync::mpsc::{self, Sender};
+use std::thread;
 use std::time::Duration;
 
 use anyhow::Result;
 use clap::Parser;
 use ratatui::DefaultTerminal;
-use ratatui::crossterm::event::{self, Event, KeyEventKind};
+use ratatui::crossterm::event::{self, Event, KeyEvent, KeyEventKind};
 
 use agent::Agent;
 use app::App;
 use keys::Keymap;
+use watch::Watch;
 
-/// How long the main loop waits for a key before it reads from the Rex
-/// connection again. Reading is what answers the server's pings.
-const TICK: Duration = Duration::from_millis(250);
+/// How long the main loop waits for something to happen before it reads
+/// from the Rex connection again. Reading is what answers the server's pings.
+const TICK: Duration = Duration::from_secs(1);
 
 #[derive(Parser)]
 #[command(version, about = "A review pane that sits beside your AI agent in Rex")]
@@ -42,40 +48,96 @@ struct Cli {
     agent_block: Option<String>,
 }
 
+/// Something the main loop reacts to. Each kind comes from a thread of its
+/// own, and all of them arrive on one channel.
+enum Message {
+    Key(KeyEvent),
+    /// The terminal changed size.
+    Resized,
+    /// Files in the work tree changed.
+    FilesChanged,
+}
+
 fn main() -> Result<()> {
     let cli = Cli::parse();
     let agent = cli.agent_block.map(Agent::connect);
     let mut app = App::new(std::env::current_dir()?, agent);
 
-    let mut terminal = ratatui::init();
-    let result = run(&mut terminal, &mut app);
-    ratatui::restore();
-    result
+    ratatui::run(|terminal| run(terminal, &mut app))
 }
 
 fn run(terminal: &mut DefaultTerminal, app: &mut App) -> Result<()> {
+    let (sender, messages) = mpsc::channel();
+    read_keys(sender.clone());
+
+    // The watch on the work tree, or why it couldn't start, once tried.
+    let mut watch: Option<Result<Watch>> = None;
     let mut keymap = Keymap::default();
     while !app.should_quit {
+        // The work tree may only be found later, when r is pressed in a
+        // directory that has since become a repository.
+        if watch.is_none()
+            && let Some(repo) = &app.repo
+        {
+            let started = watch_work_tree(repo.root(), &sender);
+            if let Err(err) = &started {
+                app.error(format!("{err:#}. Press r to read the changes again."));
+            }
+            watch = Some(started);
+        }
+
         app.tick();
         terminal.draw(|frame| ui::draw(frame, app))?;
 
-        if !event::poll(TICK)? {
-            continue;
-        }
-        let Event::Key(key) = event::read()? else {
-            continue;
-        };
-        if key.kind != KeyEventKind::Press {
-            continue;
-        }
-        // While a comment is being written, keys are text for it.
-        if app.is_editing() {
-            if let Some(edit) = keys::edit(key) {
-                app.edit(edit);
+        // Wait for the next message, for at most one tick, and take with
+        // it the ones that have queued up behind it. However many times the
+        // files changed, they are read once.
+        let next = messages.recv_timeout(TICK).ok();
+        let mut files_changed = false;
+        for message in next.into_iter().chain(messages.try_iter()) {
+            match message {
+                Message::Key(key) => {
+                    // While a comment is being written, keys are text for it.
+                    if app.is_editing() {
+                        if let Some(edit) = keys::edit(key) {
+                            app.edit(edit);
+                        }
+                    } else if let Some(command) = keymap.command(key) {
+                        app.handle(command);
+                    }
+                }
+                Message::FilesChanged => files_changed = true,
+                // Drawing again is all that a new size calls for.
+                Message::Resized => {}
             }
-        } else if let Some(command) = keymap.command(key) {
-            app.handle(command);
+        }
+        if files_changed {
+            app.reload();
         }
     }
     Ok(())
+}
+
+/// Sends key presses and size changes from a thread that reads the terminal.
+fn read_keys(sender: Sender<Message>) {
+    thread::spawn(move || {
+        loop {
+            let message = match event::read() {
+                Ok(Event::Key(key)) if key.kind == KeyEventKind::Press => Message::Key(key),
+                Ok(Event::Resize(..)) => Message::Resized,
+                Ok(_) => continue,
+                Err(_) => return,
+            };
+            if sender.send(message).is_err() {
+                return;
+            }
+        }
+    });
+}
+
+/// Starts watching the work tree at `root`. Each change there sends a
+/// message.
+fn watch_work_tree(root: &Path, sender: &Sender<Message>) -> Result<Watch> {
+    let sender = sender.clone();
+    watch::watch(root, move || drop(sender.send(Message::FilesChanged)))
 }

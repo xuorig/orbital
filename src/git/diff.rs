@@ -4,8 +4,15 @@
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct FileDiff {
     pub hunks: Vec<Hunk>,
-    /// Git found the file to be binary, so there are no hunks.
-    pub binary: bool,
+    /// Why there are no hunks, when the file did change.
+    pub unshown: Option<Unshown>,
+}
+
+/// A reason that a changed file's lines aren't shown.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Unshown {
+    Binary,
+    TooLarge,
 }
 
 /// A run of changed lines with the unchanged lines around them.
@@ -33,42 +40,50 @@ pub enum LineKind {
     Removed,
 }
 
-/// One row of a diff read top to bottom: a hunk's header or one of its lines.
-#[derive(Debug, Clone, Copy)]
-pub enum Row<'a> {
-    Hunk(&'a Hunk),
-    Line(&'a DiffLine),
-}
-
 impl FileDiff {
-    /// The diff from top to bottom: each hunk's header, then its lines.
-    pub fn rows(&self) -> impl Iterator<Item = Row<'_>> {
-        self.hunks.iter().flat_map(|hunk| {
-            std::iter::once(Row::Hunk(hunk)).chain(hunk.lines.iter().map(Row::Line))
-        })
+    /// The diff of a file that is all new: every line of `text`, added.
+    pub fn added(text: &str) -> Self {
+        let lines: Vec<DiffLine> = text
+            .lines()
+            .zip(1..)
+            .map(|(text, number)| DiffLine {
+                kind: LineKind::Added,
+                old_line: None,
+                new_line: Some(number),
+                text: text.to_string(),
+            })
+            .collect();
+        if lines.is_empty() {
+            return Self::default();
+        }
+        let header = format!("@@ -0,0 +1,{} @@", lines.len());
+        Self { hunks: vec![Hunk { header, lines }], unshown: None }
     }
 
+    /// A diff that stands for a file whose lines aren't shown.
+    pub fn unshown(reason: Unshown) -> Self {
+        Self { hunks: Vec::new(), unshown: Some(reason) }
+    }
+
+    /// Every line of the diff, from top to bottom.
+    pub fn lines(&self) -> impl Iterator<Item = &DiffLine> {
+        self.hunks.iter().flat_map(|hunk| &hunk.lines)
+    }
+
+    /// How many rows the diff takes on screen: each hunk's header and lines.
     pub fn row_count(&self) -> usize {
         self.hunks.iter().map(|hunk| 1 + hunk.lines.len()).sum()
     }
 
     /// How many lines were added and how many were removed.
     pub fn line_counts(&self) -> (usize, usize) {
-        let count = |kind| {
-            self.hunks
-                .iter()
-                .flat_map(|hunk| &hunk.lines)
-                .filter(|line| line.kind == kind)
-                .count()
-        };
+        let count = |kind| self.lines().filter(|line| line.kind == kind).count();
         (count(LineKind::Added), count(LineKind::Removed))
     }
 
     /// The largest line number in the diff.
     pub fn last_line_number(&self) -> u32 {
-        self.hunks
-            .iter()
-            .flat_map(|hunk| &hunk.lines)
+        self.lines()
             .flat_map(|line| [line.old_line, line.new_line])
             .flatten()
             .max()
@@ -94,7 +109,7 @@ pub fn parse(text: &str) -> FileDiff {
         let (Some((old, new)), Some(hunk)) = (position.as_mut(), diff.hunks.last_mut()) else {
             // The lines before the first hunk describe the file.
             if line.starts_with("Binary files ") || line == "GIT binary patch" {
-                diff.binary = true;
+                diff.unshown = Some(Unshown::Binary);
             }
             continue;
         };
@@ -127,6 +142,22 @@ pub fn parse(text: &str) -> FileDiff {
         }
     }
     diff
+}
+
+/// Splits the output of `git diff` for several files into one piece for
+/// each file. Each file's piece starts with a `diff --git` line, which no
+/// line of a hunk can look like.
+pub fn split_files(patch: &str) -> Vec<&str> {
+    const START: &str = "diff --git ";
+    let mut starts: Vec<usize> = patch
+        .match_indices("\ndiff --git ")
+        .map(|(newline, _)| newline + 1)
+        .collect();
+    if patch.starts_with(START) {
+        starts.insert(0, 0);
+    }
+    let ends = starts.iter().skip(1).copied().chain([patch.len()]);
+    starts.iter().zip(ends).map(|(&start, end)| &patch[start..end]).collect()
 }
 
 /// Reads the first old and new line numbers from a hunk header such as
@@ -171,7 +202,7 @@ index 83db48f..bf2a1c9 100644
     #[test]
     fn numbers_the_lines_of_each_hunk() {
         let diff = parse(MODIFIED);
-        assert!(!diff.binary);
+        assert_eq!(diff.unshown, None);
         assert_eq!(diff.hunks.len(), 2);
         assert_eq!(diff.hunks[0].header, "@@ -1,4 +1,4 @@ fn main()");
         assert_eq!(
@@ -200,7 +231,7 @@ index 83db48f..bf2a1c9 100644
     fn counts_rows_and_changed_lines() {
         let diff = parse(MODIFIED);
         assert_eq!(diff.row_count(), 10);
-        assert_eq!(diff.rows().count(), 10);
+        assert_eq!(diff.lines().count(), 8);
         assert_eq!(diff.line_counts(), (3, 1));
         assert_eq!(diff.last_line_number(), 22);
     }
@@ -255,8 +286,42 @@ index 1f2a3b4..5c6d7e8 100644
 Binary files a/logo.png and b/logo.png differ
 ";
         let diff = parse(text);
-        assert!(diff.binary);
+        assert_eq!(diff.unshown, Some(Unshown::Binary));
         assert!(diff.hunks.is_empty());
+    }
+
+    #[test]
+    fn splits_a_patch_into_its_files() {
+        let patch = "\
+diff --git a/one.rs b/one.rs
+--- a/one.rs
++++ b/one.rs
+@@ -1 +1 @@
+-diff --git is only text here
++changed
+diff --git a/two.png b/two.png
+Binary files a/two.png and b/two.png differ
+";
+        let files = split_files(patch);
+        assert_eq!(files.len(), 2);
+        assert!(files[0].starts_with("diff --git a/one.rs") && files[0].ends_with("+changed\n"));
+        assert_eq!(parse(files[0]).line_counts(), (1, 1));
+        assert_eq!(parse(files[1]).unshown, Some(Unshown::Binary));
+        assert!(split_files("").is_empty());
+    }
+
+    #[test]
+    fn a_new_file_is_all_added_lines() {
+        let diff = FileDiff::added("one\ntwo\n");
+        assert_eq!(diff.hunks[0].header, "@@ -0,0 +1,2 @@");
+        assert_eq!(
+            numbers(&diff.hunks[0]),
+            vec![
+                (LineKind::Added, None, Some(1)),
+                (LineKind::Added, None, Some(2)),
+            ]
+        );
+        assert_eq!(FileDiff::added(""), FileDiff::default());
     }
 
     #[test]

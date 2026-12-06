@@ -46,9 +46,6 @@ pub enum Error {
     Io(#[from] io::Error),
 
     #[error(transparent)]
-    Json(#[from] serde_json::Error),
-
-    #[error(transparent)]
     WebSocket(Box<tungstenite::Error>),
 }
 

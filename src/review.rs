@@ -79,6 +79,21 @@ impl Review {
         }
     }
 
+    /// Moves comments on `path` to other lines. Each pair is the line a
+    /// comment is on and the line it goes to. The moves happen together, so
+    /// a comment can take the line that another one leaves.
+    pub fn move_comments(&mut self, path: &str, moves: &[(Anchor, Anchor)]) {
+        let Some(comments) = self.files.get_mut(path) else {
+            return;
+        };
+        for comment in comments.iter_mut() {
+            if let Some((_, to)) = moves.iter().find(|(from, _)| *from == comment.anchor) {
+                comment.anchor = *to;
+            }
+        }
+        comments.sort_by_key(|comment| comment.anchor);
+    }
+
     pub fn clear(&mut self) {
         self.files.clear();
     }
@@ -97,6 +112,46 @@ impl Review {
         }
         prompt.truncate(prompt.trim_end().len());
         prompt
+    }
+}
+
+/// Finds where a line has gone: the line nearest to `anchor`, on the same
+/// side, whose text is `quoted`. That is `anchor` itself when the line
+/// hasn't moved, and nothing when no line has that text any more.
+///
+/// Text that several lines share, such as a closing brace, can match the
+/// wrong one of them.
+pub fn relocate(anchor: Anchor, quoted: &str, lines: &[(Anchor, &str)]) -> Option<Anchor> {
+    lines
+        .iter()
+        .filter(|(other, text)| other.side == anchor.side && *text == quoted)
+        .map(|(other, _)| *other)
+        .min_by_key(|other| other.line.abs_diff(anchor.line))
+}
+
+/// Finds where several lines of one file have gone. Each of `quotes` is a
+/// line and the text it had. The answer holds, for each, the line it is on
+/// now, found as [`relocate`] finds it. One whose text is gone stays put.
+///
+/// No two end on the same line, as long as no two started on one. Of two
+/// that would, the later one stays where it was.
+pub fn relocate_all(quotes: &[(Anchor, &str)], lines: &[(Anchor, &str)]) -> Vec<Anchor> {
+    let mut found: Vec<Anchor> = quotes
+        .iter()
+        .map(|(anchor, text)| relocate(*anchor, text, lines).unwrap_or(*anchor))
+        .collect();
+    // One that stays where it was can be on the line another was moving
+    // to, so look again until no line is shared.
+    loop {
+        let shared = (0..found.len()).rev().find(|&index| {
+            let moved = found[index] != quotes[index].0;
+            let others = found.iter().enumerate().filter(|(other, _)| *other != index);
+            moved && others.into_iter().any(|(_, anchor)| *anchor == found[index])
+        });
+        match shared {
+            Some(index) => found[index] = quotes[index].0,
+            None => return found,
+        }
     }
 }
 
@@ -152,6 +207,59 @@ mod tests {
         review.remove("a.rs", anchor);
         assert!(review.is_empty());
         assert!(review.in_file("a.rs").is_empty());
+    }
+
+    #[test]
+    fn lines_are_followed_by_their_text() {
+        let new = |line| Anchor { line, side: Side::New };
+        let quotes = [(new(2), "let x = 1;"), (new(3), "let y = 2;"), (new(9), "gone();")];
+
+        // Two lines were added at the top, and line 3 was rewritten to hold
+        // what line 3 held before by coincidence.
+        let lines = [
+            (new(1), "// added"),
+            (new(2), "// added"),
+            (new(3), "let y = 2;"),
+            (new(4), "let x = 1;"),
+        ];
+        assert_eq!(relocate_all(&quotes, &lines), [new(4), new(3), new(9)]);
+    }
+
+    #[test]
+    fn lines_that_move_together_take_each_others_places() {
+        let new = |line| Anchor { line, side: Side::New };
+        let quotes = [(new(1), "a"), (new(2), "b")];
+        let lines = [(new(1), "added"), (new(2), "a"), (new(3), "b")];
+        assert_eq!(relocate_all(&quotes, &lines), [new(2), new(3)]);
+
+        let mut review = Review::default();
+        review.set("a.rs", comment(1, Side::New, "a", "on a"));
+        review.set("a.rs", comment(2, Side::New, "b", "on b"));
+        review.move_comments("a.rs", &[(new(1), new(2)), (new(2), new(3))]);
+        let places: Vec<_> = review.in_file("a.rs").iter().map(|c| (c.anchor.line, c.text.as_str())).collect();
+        assert_eq!(places, [(2, "on a"), (3, "on b")]);
+    }
+
+    #[test]
+    fn two_lines_never_end_on_the_same_line() {
+        let new = |line| Anchor { line, side: Side::New };
+        // Two closing braces, of which one is left.
+        let quotes = [(new(4), "}"), (new(8), "}")];
+        let lines = [(new(5), "}")];
+        assert_eq!(relocate_all(&quotes, &lines), [new(5), new(8)]);
+
+        // The second can't move, and it is on the line the first would take.
+        let quotes = [(new(4), "a"), (new(5), "a"), (new(6), "gone")];
+        let lines = [(new(6), "a")];
+        assert_eq!(relocate_all(&quotes, &lines), [new(4), new(5), new(6)]);
+    }
+
+    #[test]
+    fn a_line_is_found_only_on_its_own_side() {
+        let old = Anchor { line: 5, side: Side::Old };
+        let lines = [(Anchor { line: 5, side: Side::New }, "same"), (Anchor { line: 8, side: Side::Old }, "same")];
+        assert_eq!(relocate(old, "same", &lines), Some(Anchor { line: 8, side: Side::Old }));
+        assert_eq!(relocate(old, "other", &lines), None);
     }
 
     #[test]
