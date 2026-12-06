@@ -42,6 +42,7 @@ pub enum LineKind {
 
 impl FileDiff {
     /// The diff of a file that is all new: every line of `text`, added.
+    #[cfg(test)]
     pub fn added(text: &str) -> Self {
         let lines: Vec<DiffLine> = text
             .lines()

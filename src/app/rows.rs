@@ -14,8 +14,11 @@ pub struct FileView {
     pub change: FileChange,
     pub diff: FileDiff,
     /// Whether the diff was opened or closed by hand on the main page.
-    /// Until it is, the size of the diff decides.
+    /// Until it is, the size of the diff decides, and a reviewed file's is
+    /// closed.
     pub fold: Option<bool>,
+    /// The file hasn't changed since it was last reviewed.
+    pub reviewed: bool,
     /// How many digits the largest line number of the diff has.
     pub number_width: usize,
 }
@@ -23,7 +26,7 @@ pub struct FileView {
 impl FileView {
     pub fn new(change: FileChange, diff: FileDiff) -> Self {
         let number_width = diff.last_line_number().to_string().len();
-        Self { change, diff, fold: None, number_width }
+        Self { change, diff, fold: None, reviewed: false, number_width }
     }
 
     pub fn path(&self) -> &str {
@@ -32,7 +35,7 @@ impl FileView {
 
     /// Whether the main page shows the diff under the file's name.
     pub fn is_open(&self) -> bool {
-        self.fold.unwrap_or(self.diff.row_count() <= LARGEST_OPEN_DIFF)
+        self.fold.unwrap_or(!self.reviewed && self.diff.row_count() <= LARGEST_OPEN_DIFF)
     }
 }
 

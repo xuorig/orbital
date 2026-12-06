@@ -1,6 +1,6 @@
-//! The list of changed files, parsed from `git status --porcelain=v1 -z`.
+//! The list of changed files, parsed from `git diff --name-status -z`.
 
-/// One file that differs from the last commit.
+/// One file that differs from the base the changes are read against.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FileChange {
     /// The path from the root of the work tree.
@@ -20,46 +20,38 @@ pub enum Status {
     Conflicted,
 }
 
-/// Parses the output of `git status --porcelain=v1 -z`. Each entry is two
-/// status letters, a space and a path, and ends with a NUL. A renamed or
-/// copied entry is followed by one more NUL-ended field: the original path.
+/// Parses the output of `git diff --name-status -z`, keeping git's order.
+/// Each entry is a status, such as `M` or `R087`, and a path, each ended by
+/// a NUL. A rename or a copy has two paths: the original, then the new one.
 pub fn parse(output: &str) -> Vec<FileChange> {
     let mut changes = Vec::new();
     let mut fields = output.split('\0');
-    while let Some(entry) = fields.next() {
-        let (Some(code), Some(path)) = (entry.get(..2), entry.get(3..)) else {
+    while let Some(code) = fields.next() {
+        let Some(letter) = code.chars().next() else {
             continue;
         };
-        let old_path = if code.contains(['R', 'C']) {
-            fields.next().map(str::to_string)
-        } else {
-            None
+        let two_paths = matches!(letter, 'R' | 'C');
+        let first = fields.next();
+        let (old_path, path) = if two_paths { (first, fields.next()) } else { (None, first) };
+        let Some(path) = path else {
+            break;
         };
-        let status = status_of(code);
+        let status = match letter {
+            'A' | 'C' => Status::Added,
+            'D' => Status::Deleted,
+            'R' => Status::Renamed,
+            'U' => Status::Conflicted,
+            _ => Status::Modified,
+        };
         changes.push(FileChange {
             path: path.to_string(),
             // A copy leaves the original in place, so only a rename has an
             // old path worth showing.
-            old_path: old_path.filter(|_| status == Status::Renamed),
+            old_path: old_path.filter(|_| status == Status::Renamed).map(str::to_string),
             status,
         });
     }
-    changes.sort_by(|a, b| a.path.cmp(&b.path));
     changes
-}
-
-/// Reduces git's two letters, one for the index and one for the work tree,
-/// to a single status for the file compared with the last commit.
-fn status_of(code: &str) -> Status {
-    match code {
-        "??" => Status::Untracked,
-        "AA" | "DD" => Status::Conflicted,
-        _ if code.contains('U') => Status::Conflicted,
-        _ if code.contains('D') => Status::Deleted,
-        _ if code.contains('R') => Status::Renamed,
-        _ if code.contains(['A', 'C']) => Status::Added,
-        _ => Status::Modified,
-    }
 }
 
 #[cfg(test)]
@@ -75,33 +67,33 @@ mod tests {
     }
 
     #[test]
-    fn parses_each_status_and_sorts_by_path() {
-        let output = " M src/main.rs\0A  new.rs\0 D gone.rs\0?? notes.txt\0UU both.rs\0MM twice.rs\0";
+    fn parses_each_status_in_git_order() {
+        let output = "M\0src/main.rs\0A\0new.rs\0D\0gone.rs\0T\0link\0U\0both.rs\0C100\0a.rs\0copy.rs\0";
         assert_eq!(
             parse(output),
             vec![
-                change("both.rs", Status::Conflicted),
-                change("gone.rs", Status::Deleted),
-                change("new.rs", Status::Added),
-                change("notes.txt", Status::Untracked),
                 change("src/main.rs", Status::Modified),
-                change("twice.rs", Status::Modified),
+                change("new.rs", Status::Added),
+                change("gone.rs", Status::Deleted),
+                change("link", Status::Modified),
+                change("both.rs", Status::Conflicted),
+                change("copy.rs", Status::Added),
             ]
         );
     }
 
     #[test]
     fn reads_the_original_path_of_a_rename() {
-        let output = "R  new name.rs\0old name.rs\0 M after.rs\0";
+        let output = "R087\0old name.rs\0new name.rs\0M\0after.rs\0";
         assert_eq!(
             parse(output),
             vec![
-                change("after.rs", Status::Modified),
                 FileChange {
                     path: "new name.rs".to_string(),
                     old_path: Some("old name.rs".to_string()),
                     status: Status::Renamed,
                 },
+                change("after.rs", Status::Modified),
             ]
         );
     }

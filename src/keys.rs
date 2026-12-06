@@ -20,8 +20,13 @@ pub enum Command {
     /// Write a comment on the selected line, or edit the one there.
     Comment,
     DeleteComment,
+    DeleteAllComments,
     /// Send the review to the agent.
     Send,
+    /// Take the changes on screen as reviewed, without sending anything.
+    MarkReviewed,
+    /// Compare the changes with the next base.
+    CycleBase,
     Quit,
 }
 
@@ -85,7 +90,10 @@ impl Keymap {
             KeyCode::Char('r') => Command::Refresh,
             KeyCode::Char('c') => Command::Comment,
             KeyCode::Char('x') => Command::DeleteComment,
+            KeyCode::Char('X') => Command::DeleteAllComments,
             KeyCode::Char('S') => Command::Send,
+            KeyCode::Char('m') => Command::MarkReviewed,
+            KeyCode::Char('b') => Command::CycleBase,
             _ => return None,
         };
         Some(command)

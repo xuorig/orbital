@@ -6,13 +6,17 @@ mod rows;
 #[cfg(test)]
 mod tests;
 
+use std::collections::HashSet;
 use std::path::PathBuf;
+
+use anyhow::Result;
 
 use crate::agent::Agent;
 use crate::cursor::Cursor;
 use crate::git::{FileChange, FileDiff, Repo};
 use crate::keys::{Command, Edit, Motion};
 use crate::review::{Comment, Review, comment_count};
+use crate::saved::{Saved, Store};
 
 use place::{Place, PlaceKind, find_place, follow, place_at, reanchor};
 use rows::{file_at, screen_rows};
@@ -23,6 +27,10 @@ pub struct App {
     pub dir: PathBuf,
     /// The work tree that holds `dir`, when there is one.
     pub repo: Option<Repo>,
+    /// What the changes are compared with.
+    pub base: Base,
+    /// The base in words, to follow "changes", such as "since main".
+    pub base_label: String,
     /// The changed files, sorted by path.
     pub files: Vec<FileView>,
     /// The file that has the screen to itself. The main page, which lists
@@ -38,10 +46,58 @@ pub struct App {
     pub should_quit: bool,
     /// The selected row of the screen, and how far the screen is scrolled.
     cursor: Cursor,
-    /// The last command asked whether to quit and lose the unsent comments.
-    confirming_quit: bool,
+    /// What the last command asked to have confirmed by pressing its key
+    /// again.
+    confirming: Option<Confirm>,
     /// How many rows of the screen show the page, which sizes a half page.
     window_height: usize,
+    /// The last commit when the repository was found, which is the base
+    /// that keeps what the agent commits in view.
+    start: Option<String>,
+    /// The snapshot of the work tree when it was last reviewed: when the
+    /// review was sent, or the changes were marked as reviewed.
+    reviewed_tree: Option<String>,
+    /// The snapshot that the files on screen were read from.
+    shown_tree: Option<String>,
+    /// Where the review is kept between runs.
+    store: Option<Store>,
+}
+
+/// What the changes can be compared with.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Base {
+    /// The last commit when orbital started, so that the agent's commits
+    /// stay in view.
+    Start,
+    /// The work tree when it was last reviewed, to show only what changed
+    /// after.
+    LastReview,
+    /// Where the branch left the main branch.
+    Branch,
+    /// The last commit.
+    LastCommit,
+}
+
+/// The bases in the order the `b` key goes through them.
+const BASES: [Base; 4] = [Base::Start, Base::LastReview, Base::Branch, Base::LastCommit];
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Confirm {
+    Quit,
+    DeleteAllComments,
+}
+
+/// The changes, read against a base.
+struct Reading {
+    /// The base they were read against, which differs from the one asked
+    /// for when that one is no longer there.
+    base: Base,
+    label: String,
+    /// The snapshot that was read.
+    tree: String,
+    changes: Vec<(FileChange, FileDiff)>,
+    /// The files that haven't changed since they were last reviewed.
+    reviewed: HashSet<String>,
 }
 
 /// A file that has the screen to itself.
@@ -62,6 +118,8 @@ impl App {
         let mut app = Self {
             dir,
             repo: None,
+            base: Base::Start,
+            base_label: String::new(),
             files: Vec::new(),
             focus: None,
             draft: None,
@@ -70,8 +128,12 @@ impl App {
             notice: None,
             should_quit: false,
             cursor: Cursor::default(),
-            confirming_quit: false,
+            confirming: None,
             window_height: 0,
+            start: None,
+            reviewed_tree: None,
+            shown_tree: None,
+            store: None,
         };
         app.reload();
         app
@@ -95,20 +157,13 @@ impl App {
 
     pub fn handle(&mut self, command: Command) {
         self.notice = None;
-        let confirming_quit = std::mem::take(&mut self.confirming_quit);
+        let confirming = self.confirming.take();
         match command {
             Command::Move(motion) => self.move_cursor(motion),
             Command::Open => self.open_focus(),
             Command::Back => self.close_focus(),
             Command::Close if self.focus.is_some() => self.close_focus(),
-            Command::Close if self.review.is_empty() || confirming_quit => self.should_quit = true,
-            Command::Close => {
-                self.confirming_quit = true;
-                self.info(format!(
-                    "Quitting loses {} not sent yet. Press q again to quit.",
-                    comment_count(self.review.len())
-                ));
-            }
+            Command::Close => self.quit(confirming == Some(Confirm::Quit)),
             Command::Quit => self.should_quit = true,
             Command::ToggleFold => self.toggle_fold(),
             Command::NextFile => self.jump_file(1),
@@ -116,7 +171,12 @@ impl App {
             Command::Refresh => self.reload(),
             Command::Comment => self.start_comment(),
             Command::DeleteComment => self.delete_comment(),
+            Command::DeleteAllComments => {
+                self.delete_all_comments(confirming == Some(Confirm::DeleteAllComments));
+            }
             Command::Send => self.send_review(),
+            Command::MarkReviewed => self.mark_reviewed(),
+            Command::CycleBase => self.cycle_base(),
         }
     }
 
@@ -169,14 +229,102 @@ impl App {
     pub fn reload(&mut self) {
         if self.repo.is_none() {
             self.repo = Repo::discover(&self.dir).ok();
+            self.open_repo();
         }
         let Some(repo) = &self.repo else {
             return;
         };
-        match repo.changes() {
-            Ok(changes) => self.replace_files(changes),
+        match self.read(repo) {
+            Ok(reading) => {
+                self.base = reading.base;
+                self.base_label = reading.label;
+                self.shown_tree = Some(reading.tree);
+                self.replace_files(reading.changes, &reading.reviewed);
+            }
             Err(err) => self.error(err),
         }
+    }
+
+    /// Saves the review, if it changed since it was last saved.
+    pub fn persist(&mut self) {
+        let Some(store) = &mut self.store else {
+            return;
+        };
+        let saved = Saved::new(&self.review, self.reviewed_tree.as_deref());
+        if let Err(err) = store.write(&saved) {
+            self.error(err);
+        }
+    }
+
+    /// Takes up a repository that was just found: notes where it started,
+    /// and restores the review saved there.
+    fn open_repo(&mut self) {
+        let Some(repo) = &self.repo else {
+            return;
+        };
+        self.start = repo.head().ok();
+        let opened = repo.git_path("orbital/review.json").and_then(Store::open);
+        let (store, saved) = match opened {
+            Ok(opened) => opened,
+            Err(err) => return self.error(format!("{err:#}. The review won't be saved.")),
+        };
+        // A snapshot that git has since cleaned away can't be a base.
+        let reviewed_tree = saved.reviewed_tree.as_ref().filter(|tree| repo.has_tree(tree));
+        self.reviewed_tree = reviewed_tree.cloned();
+        self.review = saved.review();
+        self.store = Some(store);
+        if !self.review.is_empty() {
+            let count = comment_count(self.review.len());
+            self.info(format!("Restored {count} from last time."));
+        }
+    }
+
+    /// Reads the changes against the base. A base that is no longer there,
+    /// such as a branch that was deleted, gives way to the start.
+    fn read(&self, repo: &Repo) -> Result<Reading> {
+        let now = repo.snapshot()?;
+        let (base, (id, label)) = match self.resolve(repo, self.base)? {
+            Some(found) => (self.base, found),
+            None => (Base::Start, self.resolve(repo, Base::Start)?.unwrap_or_default()),
+        };
+        let changes = repo.changes(&id, &now)?;
+
+        // Against the last review, everything listed changed after it. A
+        // review whose snapshot git has cleaned away marks nothing.
+        let changed = match &self.reviewed_tree {
+            Some(reviewed) if base != Base::LastReview => repo.changed_paths(reviewed, &now).ok(),
+            _ => None,
+        };
+        let reviewed = match changed {
+            Some(changed) => {
+                let paths = changes.iter().map(|(change, _)| &change.path);
+                paths.filter(|path| !changed.contains(*path)).cloned().collect()
+            }
+            None => HashSet::new(),
+        };
+        Ok(Reading { base, label, tree: now.tree, changes, reviewed })
+    }
+
+    /// The tree or commit that `base` stands for, and how to say so. None
+    /// when the base isn't there.
+    fn resolve(&self, repo: &Repo, base: Base) -> Result<Option<(String, String)>> {
+        Ok(match base {
+            Base::Start => {
+                let start = match &self.start {
+                    Some(start) => start.clone(),
+                    None => repo.head()?,
+                };
+                let label = format!("since start ({})", short_id(&start));
+                Some((start, label))
+            }
+            Base::LastReview => {
+                // Snapshots belong to no branch, so git may clean them away.
+                let tree = self.reviewed_tree.clone().filter(|tree| repo.has_tree(tree));
+                tree.map(|tree| (tree, "since your last review".to_string()))
+            }
+            Base::Branch => repo.branch_base().map(|(branch, id)| (id, format!("since {branch}"))),
+            Base::LastCommit => Some((repo.head()?, "since the last commit".to_string())),
+        })
     }
 
     pub fn error(&mut self, error: impl std::fmt::Display) {
@@ -187,15 +335,21 @@ impl App {
     /// What can carry over does: which diffs are open, and the comments,
     /// the comment being written and the cursor, which move with their
     /// lines.
-    fn replace_files(&mut self, changes: Vec<(FileChange, FileDiff)>) {
+    ///
+    /// `reviewed` holds the files that haven't changed since they were last
+    /// reviewed. One that has changed since decides again whether its diff
+    /// is open.
+    fn replace_files(&mut self, changes: Vec<(FileChange, FileDiff)>, reviewed: &HashSet<String>) {
         let place = self.selected_place();
 
         let mut old = std::mem::take(&mut self.files);
         let mut files: Vec<FileView> = changes
             .into_iter()
             .map(|(change, diff)| {
-                let fold = file_at(&old, &change.path).and_then(|file| file.fold);
-                FileView { fold, ..FileView::new(change, diff) }
+                let reviewed = reviewed.contains(&change.path);
+                let before = file_at(&old, &change.path);
+                let fold = before.filter(|file| reviewed || !file.reviewed).and_then(|file| file.fold);
+                FileView { fold, reviewed, ..FileView::new(change, diff) }
             })
             .collect();
         // A file that is no longer changed stays as it was while a comment
@@ -390,10 +544,105 @@ impl App {
         }
         let agent = agent.program().unwrap_or("the agent").to_string();
         self.review.clear();
-        self.info(format!("Sent {} to {agent}.", comment_count(count)));
         if let Some(place) = place {
             self.select_in_place(&place);
         }
+        let shown = match self.set_reviewed() {
+            true => " Showing what changes from here on; b shows the rest.",
+            false => "",
+        };
+        // A failure to read the changes again is worth more than this.
+        if self.notice.is_none() {
+            self.info(format!("Sent {} to {agent}.{shown}", comment_count(count)));
+        }
+    }
+
+    /// Takes the changes on screen as reviewed, without sending anything.
+    fn mark_reviewed(&mut self) {
+        if self.shown_tree.is_none() {
+            return self.info("There are no changes to mark as reviewed.");
+        }
+        if self.set_reviewed() && self.notice.is_none() {
+            self.info("Marked the changes as reviewed. Showing what changes from here on; b shows the rest.");
+        }
+    }
+
+    /// Takes the snapshot on screen as the last one reviewed, and compares
+    /// the changes with it from then on, so that only what is new shows.
+    /// Returns whether there was a snapshot to take.
+    fn set_reviewed(&mut self) -> bool {
+        let Some(tree) = self.shown_tree.clone() else {
+            return false;
+        };
+        self.reviewed_tree = Some(tree);
+        self.base = Base::LastReview;
+        self.reload();
+        true
+    }
+
+    /// Compares the changes with the next base that is there and shows
+    /// something else. Bases that are one commit count as one, and the
+    /// first of them in [`BASES`] stands for the rest: before the agent
+    /// commits, the start and the last commit are the same.
+    fn cycle_base(&mut self) {
+        let Some(repo) = &self.repo else {
+            return self.info("This directory is not in a git repository.");
+        };
+        let mut distinct: Vec<(Base, String)> = Vec::new();
+        for base in BASES {
+            if let Ok(Some((id, _))) = self.resolve(repo, base)
+                && !distinct.iter().any(|(_, other)| *other == id)
+            {
+                distinct.push((base, id));
+            }
+        }
+        // The base on screen, or the one that stands for it.
+        let current = self.resolve(repo, self.base).ok().flatten().map(|(id, _)| id);
+        let at = distinct.iter().position(|(_, id)| Some(id) == current.as_ref());
+        let next = match at {
+            Some(at) => distinct.get((at + 1) % distinct.len()).filter(|_| distinct.len() > 1),
+            None => distinct.first(),
+        };
+        let Some(&(next, _)) = next else {
+            return self.info("Every other base shows the same changes as this one.");
+        };
+        self.base = next;
+        self.reload();
+        if self.notice.is_none() {
+            self.info(format!("Showing the changes {}.", self.base_label));
+        }
+    }
+
+    /// Quits, unless that loses comments: those that could not be saved.
+    /// Then it asks first, and quits when `confirmed`.
+    fn quit(&mut self, confirmed: bool) {
+        self.persist();
+        let saved = self.store.as_ref().is_some_and(|store| !store.failed);
+        if self.review.is_empty() || saved || confirmed {
+            self.should_quit = true;
+            return;
+        }
+        self.confirming = Some(Confirm::Quit);
+        let count = comment_count(self.review.len());
+        self.info(format!("Quitting loses {count}, which could not be saved. Press q again to quit."));
+    }
+
+    /// Deletes every comment, once `confirmed`, and asks first otherwise.
+    fn delete_all_comments(&mut self, confirmed: bool) {
+        if self.review.is_empty() {
+            return self.info("There are no comments to delete.");
+        }
+        let count = comment_count(self.review.len());
+        if !confirmed {
+            self.confirming = Some(Confirm::DeleteAllComments);
+            return self.info(format!("Press X again to delete {count}."));
+        }
+        let place = self.selected_place();
+        self.review.clear();
+        if let Some(place) = place {
+            self.select_in_place(&place);
+        }
+        self.info(format!("Deleted {count}."));
     }
 
     /// What the selected row shows.
@@ -424,4 +673,9 @@ impl App {
     fn info(&mut self, message: impl Into<String>) {
         self.notice = Some(Notice::Info(message.into()));
     }
+}
+
+/// The first seven characters of a git ID, which is how git abbreviates them.
+fn short_id(id: &str) -> &str {
+    id.get(..7).unwrap_or(id)
 }

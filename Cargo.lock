@@ -1026,6 +1026,7 @@ dependencies = [
  "notify",
  "ratatui",
  "rex",
+ "serde",
  "serde_json",
 ]
 

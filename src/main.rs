@@ -9,8 +9,8 @@
 //! - `app` holds the state between them, and `keys` turns key presses into
 //!   the commands that change it.
 //!
-//! `agent` is the connection to the agent's pane in Rex, and `watch` notices
-//! when files change on disk.
+//! `agent` is the connection to the agent's pane in Rex, `watch` notices
+//! when files change on disk, and `saved` keeps the review between runs.
 
 mod agent;
 mod app;
@@ -18,6 +18,7 @@ mod cursor;
 mod git;
 mod keys;
 mod review;
+mod saved;
 mod ui;
 mod watch;
 
@@ -79,7 +80,7 @@ fn run(terminal: &mut DefaultTerminal, app: &mut App) -> Result<()> {
         if watch.is_none()
             && let Some(repo) = &app.repo
         {
-            let started = watch_work_tree(repo.root(), &sender);
+            let started = watch_work_tree(repo.root(), repo.git_dir(), &sender);
             if let Err(err) = &started {
                 app.error(format!("{err:#}. Press r to read the changes again."));
             }
@@ -114,7 +115,9 @@ fn run(terminal: &mut DefaultTerminal, app: &mut App) -> Result<()> {
         if files_changed {
             app.reload();
         }
+        app.persist();
     }
+    app.persist();
     Ok(())
 }
 
@@ -135,9 +138,9 @@ fn read_keys(sender: Sender<Message>) {
     });
 }
 
-/// Starts watching the work tree at `root`. Each change there sends a
-/// message.
-fn watch_work_tree(root: &Path, sender: &Sender<Message>) -> Result<Watch> {
+/// Starts watching the work tree at `root`, whose repository is `git_dir`.
+/// Each change there sends a message.
+fn watch_work_tree(root: &Path, git_dir: &Path, sender: &Sender<Message>) -> Result<Watch> {
     let sender = sender.clone();
-    watch::watch(root, move || drop(sender.send(Message::FilesChanged)))
+    watch::watch(root, git_dir, move || drop(sender.send(Message::FilesChanged)))
 }

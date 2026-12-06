@@ -38,8 +38,13 @@ fn long_diff() -> FileDiff {
 /// An app on the main page, with these files changed.
 fn app_with(files: Vec<(&str, FileDiff)>) -> App {
     let mut app = App::new(PathBuf::from("/nonexistent/orbital-test"), None);
-    app.replace_files(files.into_iter().map(|(path, diff)| (change(path), diff)).collect());
+    reread(&mut app, files.into_iter().map(|(path, diff)| (change(path), diff)).collect());
     app
+}
+
+/// Gives the app a new reading of the files, none of them reviewed.
+fn reread(app: &mut App, changes: Vec<(FileChange, FileDiff)>) {
+    app.replace_files(changes, &HashSet::new());
 }
 
 /// An app with `a.rs` changed and given the screen, as if `enter` was
@@ -308,7 +313,7 @@ fn when_the_file_on_screen_has_no_changes_left_the_cursor_goes_to_the_next_file(
     ]);
     press(&mut app, &[Command::NextFile, Command::Open, DOWN, DOWN]);
 
-    app.replace_files(vec![(change("a.rs"), parse_diff(DIFF)), (change("c.rs"), parse_diff(DIFF))]);
+    reread(&mut app, vec![(change("a.rs"), parse_diff(DIFF)), (change("c.rs"), parse_diff(DIFF))]);
     assert!(app.focus.is_none());
     let rows = app.rows();
     let row = &rows[selected(&app)];
@@ -321,7 +326,7 @@ fn the_cursor_follows_its_line_through_a_reload() {
     // On "SECOND", the fourth row, two rows below the top of the window.
     app.cursor = Cursor { selected: 3, offset: 1 };
 
-    app.replace_files(vec![(change("a.rs"), parse_diff(DIFF_WITH_TWO_MORE_LINES))]);
+    reread(&mut app, vec![(change("a.rs"), parse_diff(DIFF_WITH_TWO_MORE_LINES))]);
     // "SECOND" is now the sixth row, and still two rows below the top.
     assert_eq!(app.cursor(), Cursor { selected: 5, offset: 3 });
 }
@@ -332,7 +337,7 @@ fn the_main_page_cursor_follows_its_file_through_a_reload() {
     press(&mut app, &[DOWN, DOWN]);
 
     // A file that sorts first appears, and b.rs gains two lines.
-    app.replace_files(vec![
+    reread(&mut app, vec![
         (change("a.rs"), parse_diff(DIFF)),
         (change("b.rs"), parse_diff(DIFF_WITH_TWO_MORE_LINES)),
     ]);
@@ -350,7 +355,7 @@ fn a_comment_follows_its_line_through_a_reload() {
     comment(&mut app, "shout?");
     assert_eq!(selected(&app), 4);
 
-    app.replace_files(vec![(change("a.rs"), parse_diff(DIFF_WITH_TWO_MORE_LINES))]);
+    reread(&mut app, vec![(change("a.rs"), parse_diff(DIFF_WITH_TWO_MORE_LINES))]);
     let moved = Anchor { line: 4, side: Side::New };
     assert_eq!(app.review.get("a.rs", moved).unwrap().text, "shout?");
     assert_eq!((row_kinds(&app).as_str(), selected(&app)), ("hlllllcl", 6));
@@ -367,7 +372,7 @@ fn comments_on_lines_that_move_together_all_follow() {
     comment(&mut app, "two");
     assert_eq!(row_kinds(&app), "hlcllcl");
 
-    app.replace_files(vec![(change("a.rs"), parse_diff(DIFF_WITH_TWO_MORE_LINES))]);
+    reread(&mut app, vec![(change("a.rs"), parse_diff(DIFF_WITH_TWO_MORE_LINES))]);
     assert_eq!(row_kinds(&app), "hlllcllcl");
 }
 
@@ -379,7 +384,7 @@ fn a_comment_whose_line_was_rewritten_is_shown_first() {
 
     // New line 2 still exists, but no line says "SECOND" any more.
     let rewritten = "@@ -1,3 +1,3 @@\n first\n-second\n+2nd\n third\n";
-    app.replace_files(vec![(change("a.rs"), parse_diff(rewritten))]);
+    reread(&mut app, vec![(change("a.rs"), parse_diff(rewritten))]);
     assert_eq!(row_kinds(&app), "chllll");
     assert!(matches!(&app.rows()[0].kind, RowKind::Comment(row) if row.detached));
 }
@@ -391,7 +396,7 @@ fn a_comment_being_written_survives_a_reload() {
     press(&mut app, &[DOWN, DOWN, Command::Comment]);
     type_text(&mut app, "why");
 
-    app.replace_files(vec![(change("a.rs"), parse_diff(DIFF_WITH_TWO_MORE_LINES))]);
+    reread(&mut app, vec![(change("a.rs"), parse_diff(DIFF_WITH_TWO_MORE_LINES))]);
     assert_eq!((row_kinds(&app).as_str(), selected(&app)), ("hllllell", 5));
     assert_eq!(app.draft.as_ref().unwrap().text, "why");
 }
@@ -402,7 +407,7 @@ fn a_draft_whose_line_left_the_diff_moves_to_the_top() {
     press(&mut app, &[DOWN, DOWN, Command::Comment]);
     type_text(&mut app, "why");
 
-    app.replace_files(vec![(change("a.rs"), parse_diff("@@ -9 +9 @@\n-x\n+y\n"))]);
+    reread(&mut app, vec![(change("a.rs"), parse_diff("@@ -9 +9 @@\n-x\n+y\n"))]);
     assert_eq!((row_kinds(&app).as_str(), selected(&app)), ("ehll", 0));
 }
 
@@ -413,13 +418,13 @@ fn a_file_stays_while_a_comment_is_being_written_on_it() {
     type_text(&mut app, "why");
 
     // The file is committed or reverted: it is no longer changed.
-    app.replace_files(Vec::new());
+    reread(&mut app, Vec::new());
     assert_eq!((row_kinds(&app).as_str(), selected(&app)), ("hllell", 3));
     app.edit(Edit::Submit);
     assert_eq!(app.review.len(), 1);
 
     // With the comment written, the next reading lets the file go.
-    app.replace_files(Vec::new());
+    reread(&mut app, Vec::new());
     assert!(app.focus.is_none() && app.files.is_empty());
     assert!(matches!(app.notice, Some(Notice::Info(_))));
     assert_eq!(app.review.len(), 1);
@@ -429,7 +434,7 @@ fn a_file_stays_while_a_comment_is_being_written_on_it() {
 fn folds_carry_over_a_reload_and_a_draft_keeps_its_file_open() {
     let mut app = app_with(vec![("a.rs", parse_diff(DIFF)), ("big.rs", long_diff())]);
     press(&mut app, &[Command::ToggleFold]);
-    app.replace_files(vec![(change("a.rs"), parse_diff(DIFF)), (change("big.rs"), long_diff())]);
+    reread(&mut app, vec![(change("a.rs"), parse_diff(DIFF)), (change("big.rs"), long_diff())]);
     assert_eq!(row_kinds(&app), "ff");
 
     // A comment started in a diff that then grows too long to start open.
@@ -437,7 +442,7 @@ fn folds_carry_over_a_reload_and_a_draft_keeps_its_file_open() {
     app.files[0].fold = None;
     let mut grown = String::from("@@ -1,1 +1,41 @@\n first\n");
     grown.extend((1..=40).map(|number| format!("+more {number}\n")));
-    app.replace_files(vec![(change("a.rs"), parse_diff(&grown)), (change("big.rs"), long_diff())]);
+    reread(&mut app, vec![(change("a.rs"), parse_diff(&grown)), (change("big.rs"), long_diff())]);
     assert!(!app.files[0].is_open());
     assert!(matches!(&app.rows()[selected(&app)].kind, RowKind::Comment(row) if row.editing));
 }
@@ -453,4 +458,135 @@ fn giving_up_a_comment_in_a_diff_that_closed_lands_on_the_file() {
 
     app.edit(Edit::Cancel);
     assert_eq!((row_kinds(&app).as_str(), selected(&app)), ("ffhllll", 0));
+}
+
+// The tests below run the app on a real repository.
+
+use crate::git::tests::TempRepo;
+
+/// A repository with `a.txt` and `b.txt` committed, then both changed.
+fn repo_with_two_changes(name: &str) -> TempRepo {
+    let temp = TempRepo::new(name);
+    temp.write("a.txt", "a\n");
+    temp.write("b.txt", "b\n");
+    temp.commit_all("first");
+    temp.write("a.txt", "a\nmore a\n");
+    temp.write("b.txt", "b\nmore b\n");
+    temp
+}
+
+fn paths(app: &App) -> Vec<(&str, bool)> {
+    app.files.iter().map(|file| (file.path(), file.reviewed)).collect()
+}
+
+#[test]
+fn what_the_agent_commits_stays_in_view() {
+    let temp = repo_with_two_changes("app-commit");
+    let mut app = App::new(temp.dir.clone(), None);
+    assert_eq!(app.files.len(), 2);
+    assert!(app.base_label.starts_with("since start ("));
+
+    temp.commit_all("the agent's work");
+    temp.write("c.txt", "c\n");
+    app.reload();
+    assert_eq!(paths(&app), [("a.txt", false), ("b.txt", false), ("c.txt", false)]);
+
+    // On main there is no branch's base, so b goes to the last commit.
+    app.handle(Command::CycleBase);
+    assert_eq!(app.base, Base::LastCommit);
+    assert_eq!(paths(&app), [("c.txt", false)]);
+    app.handle(Command::CycleBase);
+    assert_eq!(app.base, Base::Start);
+}
+
+#[test]
+fn reviewed_files_close_and_open_again_when_they_change() {
+    let temp = repo_with_two_changes("app-reviewed");
+    let mut app = App::new(temp.dir.clone(), None);
+    assert_eq!(row_kinds(&app), "fhllfhll");
+
+    // Marking shows what changes from then on, which is nothing yet.
+    app.handle(Command::MarkReviewed);
+    assert_eq!(app.base, Base::LastReview);
+    assert!(app.files.is_empty());
+
+    temp.write("b.txt", "b\nmore b\nand more\n");
+    app.reload();
+    assert_eq!(paths(&app), [("b.txt", false)]);
+    assert_eq!(row_kinds(&app), "fhlll");
+
+    // Since the start, the file reviewed and unchanged since is closed.
+    app.handle(Command::CycleBase);
+    assert_eq!(app.base, Base::Start);
+    assert_eq!(paths(&app), [("a.txt", true), ("b.txt", false)]);
+    assert_eq!(row_kinds(&app), "ffhlll");
+}
+
+#[test]
+fn a_file_closed_by_hand_opens_again_when_it_changes_after_review() {
+    let temp = repo_with_two_changes("app-fold");
+    let mut app = App::new(temp.dir.clone(), None);
+    press(&mut app, &[Command::MarkReviewed, Command::CycleBase]);
+    assert_eq!(paths(&app), [("a.txt", true), ("b.txt", true)]);
+    // Opened by hand while reviewed, then closed again.
+    press(&mut app, &[Command::ToggleFold, Command::ToggleFold]);
+    assert_eq!(app.files[0].fold, Some(false));
+
+    temp.write("a.txt", "changed again\n");
+    app.reload();
+    assert_eq!(app.files[0].fold, None);
+    assert!(app.files[0].is_open());
+}
+
+#[test]
+fn the_review_is_kept_between_runs() {
+    let temp = repo_with_two_changes("app-saved");
+    let mut app = App::new(temp.dir.clone(), None);
+    // On the added line of a.txt.
+    press(&mut app, &[DOWN, DOWN, DOWN]);
+    comment(&mut app, "why more?");
+    app.handle(Command::MarkReviewed);
+    app.persist();
+    drop(app);
+
+    let mut app = App::new(temp.dir.clone(), None);
+    let anchor = Anchor { line: 2, side: Side::New };
+    assert_eq!(app.review.get("a.txt", anchor).unwrap().text, "why more?");
+    assert!(matches!(&app.notice, Some(Notice::Info(text)) if text.starts_with("Restored 1 comment")));
+    assert_eq!(paths(&app), [("a.txt", true), ("b.txt", true)]);
+
+    // Quitting with saved comments doesn't ask.
+    app.handle(Command::Close);
+    assert!(app.should_quit);
+}
+
+#[test]
+fn deleting_every_comment_asks_first() {
+    let mut app = app_with(vec![("a.rs", parse_diff(DIFF))]);
+    press(&mut app, &[DOWN, DOWN]);
+    comment(&mut app, "one");
+    app.handle(Command::DeleteAllComments);
+    assert_eq!(app.review.len(), 1);
+    // Another key in between cancels the question.
+    press(&mut app, &[UP, Command::DeleteAllComments]);
+    assert_eq!(app.review.len(), 1);
+    app.handle(Command::DeleteAllComments);
+    assert!(app.review.is_empty());
+}
+
+#[test]
+fn a_review_whose_snapshot_git_cleaned_away_falls_back_to_the_start() {
+    let temp = repo_with_two_changes("app-pruned");
+    let mut app = App::new(temp.dir.clone(), None);
+    app.handle(Command::MarkReviewed);
+    assert_eq!(app.base, Base::LastReview);
+
+    // Git cleans the snapshot away, and the work tree changes, so the
+    // next snapshot doesn't write the same tree again.
+    temp.git(&["gc", "--quiet", "--prune=now"]);
+    temp.write("a.txt", "a\nchanged\n");
+    app.reload();
+    assert!(app.notice.as_ref().is_none_or(|notice| matches!(notice, Notice::Info(_))));
+    assert_eq!(app.base, Base::Start);
+    assert_eq!(paths(&app), [("a.txt", false), ("b.txt", false)]);
 }

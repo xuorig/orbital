@@ -13,7 +13,7 @@ pub struct Screen<'a> {
     pub title: Line<'a>,
     pub hints: Hints,
     /// What to say in place of the rows when there are none.
-    pub empty_message: &'static str,
+    pub empty_message: String,
     /// How far the rows of a diff are set in from the left.
     pub indent: usize,
 }
@@ -25,6 +25,8 @@ const MAIN_HINTS: Hints = &[
     ("enter", "open"),
     ("c", "comment"),
     ("S", "send"),
+    ("m", "reviewed"),
+    ("b", "base"),
     ("q", "quit"),
 ];
 
@@ -53,15 +55,16 @@ pub fn of(app: &App) -> Screen<'_> {
                 Some(Unshown::Binary) => "Binary file.",
                 Some(Unshown::TooLarge) => "This file is too large to show.",
                 None => "No changed lines.",
-            },
+            }
+            .to_string(),
             indent: 0,
         },
         None => Screen {
             title: main_title(app),
             hints: MAIN_HINTS,
             empty_message: match app.repo {
-                Some(_) => "No changes since the last commit.",
-                None => "This directory is not in a git repository.",
+                Some(_) => format!("No changes {}.", app.base_label),
+                None => "This directory is not in a git repository.".to_string(),
             },
             indent: NESTED_INDENT,
         },
@@ -92,8 +95,14 @@ fn main_title(app: &App) -> Line<'static> {
         1 => "1 changed file".to_string(),
         n => format!("{n} changed files"),
     };
-    Line::from(vec![
+    let mut spans = vec![
         Span::raw(format!(" {count}")).bold(),
-        Span::styled(format!("  {}", display_path(repo.root())), theme::DIM),
-    ])
+        Span::raw(format!(" {}", app.base_label)),
+    ];
+    let reviewed = app.files.iter().filter(|file| file.reviewed).count();
+    if reviewed > 0 {
+        spans.push(Span::styled(format!("  ✓ {reviewed} reviewed"), theme::DIM));
+    }
+    spans.push(Span::styled(format!("  {}", display_path(repo.root())), theme::DIM));
+    Line::from(spans)
 }

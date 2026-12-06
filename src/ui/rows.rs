@@ -64,11 +64,18 @@ fn file_line<'a>(marker: Span<'a>, file: &'a FileView, comments: usize) -> Line<
     ];
     spans.extend(theme::renamed_from(change));
     spans.push(Span::styled(directory, theme::DIM));
-    spans.push(Span::raw(name));
+    // A reviewed file steps back, so that what is new to read stands out.
+    spans.push(match file.reviewed {
+        true => Span::styled(name, theme::DIM),
+        false => Span::raw(name),
+    });
     match file.diff.unshown {
         Some(Unshown::Binary) => spans.push(Span::styled("  binary", theme::DIM)),
         Some(Unshown::TooLarge) => spans.push(Span::styled("  too large to show", theme::DIM)),
         None => spans.extend(theme::line_counts(&file.diff)),
+    }
+    if file.reviewed {
+        spans.push(Span::styled("  ✓", theme::DIM));
     }
     if comments > 0 {
         spans.push(Span::styled(format!("  {}", comment_count(comments)), theme::COMMENT));

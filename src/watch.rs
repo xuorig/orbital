@@ -1,6 +1,6 @@
 //! Notices when files under a directory change.
 
-use std::path::Path;
+use std::path::{Component, Path};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -21,12 +21,15 @@ pub struct Watch {
 
 /// Calls `on_change` when files under `root` change. A burst of changes
 /// gives one call, made from a thread of the watch's own.
-pub fn watch(root: &Path, on_change: impl Fn() + Send + 'static) -> Result<Watch> {
+///
+/// Under `git_dir`, only changes to what the work tree is compared with
+/// count: HEAD, the branches and the index. The rest, such as the objects
+/// that reading the changes writes, would make each reading cause another.
+pub fn watch(root: &Path, git_dir: &Path, on_change: impl Fn() + Send + 'static) -> Result<Watch> {
+    let git_dir = git_dir.to_path_buf();
     let (changed, changes) = mpsc::channel();
     let mut watcher = notify::recommended_watcher(move |event: notify::Result<notify::Event>| {
-        // Reading a file isn't a change. Some systems report reads, and
-        // counting them would make every look at the files cause another.
-        if event.is_ok_and(|event| !matches!(event.kind, EventKind::Access(_))) {
+        if event.is_ok_and(|event| counts(&event, &git_dir)) {
             let _ = changed.send(());
         }
     })
@@ -38,6 +41,32 @@ pub fn watch(root: &Path, on_change: impl Fn() + Send + 'static) -> Result<Watch
     // This thread ends when the watcher is dropped, which closes the channel.
     thread::spawn(move || report_bursts(&changes, on_change));
     Ok(Watch { _watcher: watcher })
+}
+
+/// Whether `event` is a change worth reading the work tree again for.
+fn counts(event: &notify::Event, git_dir: &Path) -> bool {
+    // Reading a file isn't a change. Some systems report reads, and
+    // counting them would make every look at the files cause another.
+    if matches!(event.kind, EventKind::Access(_)) {
+        return false;
+    }
+    // An event without paths, such as a request to look at everything
+    // again, counts.
+    event.paths.is_empty() || event.paths.iter().any(|path| path_counts(path, git_dir))
+}
+
+/// Whether a change to `path` counts: anything outside `git_dir`, and
+/// inside it what says which commit the work tree is on and what is staged.
+fn path_counts(path: &Path, git_dir: &Path) -> bool {
+    let Ok(inside) = path.strip_prefix(git_dir) else {
+        return true;
+    };
+    match inside.components().next() {
+        Some(Component::Normal(name)) => {
+            matches!(name.to_str(), Some("HEAD" | "index" | "packed-refs" | "refs" | "MERGE_HEAD"))
+        }
+        _ => false,
+    }
 }
 
 /// Calls `on_change` once for each burst of changes, when the burst ends,
@@ -86,6 +115,21 @@ mod tests {
     }
 
     #[test]
+    fn only_some_changes_inside_git_count() {
+        let git_dir = Path::new("/work/.git");
+        let counts = |path: &str| path_counts(Path::new(path), git_dir);
+        assert!(counts("/work/src/main.rs"));
+        assert!(counts("/work/.gitignore"));
+        assert!(counts("/work/.git/HEAD"));
+        assert!(counts("/work/.git/index"));
+        assert!(counts("/work/.git/refs/heads/main"));
+        assert!(!counts("/work/.git/objects/ab/cdef"));
+        assert!(!counts("/work/.git/index.lock"));
+        assert!(!counts("/work/.git/orbital/review.json"));
+        assert!(!counts("/work/.git"));
+    }
+
+    #[test]
     fn notices_a_file_written_under_the_directory() {
         let dir = std::env::temp_dir().join(format!("orbital-watch-test-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
@@ -93,7 +137,7 @@ mod tests {
         let dir = dir.canonicalize().unwrap();
 
         let (reported, reports) = mpsc::channel();
-        let _watch = watch(&dir, move || {
+        let _watch = watch(&dir, &dir.join(".git"), move || {
             let _ = reported.send(());
         })
         .unwrap();

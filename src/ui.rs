@@ -58,7 +58,7 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
     cursor.fit(height, rows.len());
 
     if rows.is_empty() {
-        draw_message(frame, body, screen.empty_message);
+        draw_message(frame, body, &screen.empty_message);
     } else {
         rows::render(frame, body, &rows, cursor, screen.indent, &view.review);
     }

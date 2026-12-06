@@ -28,8 +28,8 @@ rex.bind("ctrl+a>o", "orbital")
 ## Use
 
 Focus the pane your agent runs in and press the key. Orbital opens to its right, in
-the agent's directory, and lists every file that differs from the last commit:
-staged, unstaged and untracked.
+the agent's directory, and lists every file the agent has changed: staged, unstaged
+and untracked, and committed since Orbital started.
 
 A file with a small diff shows the diff right under its name, so a few small
 changes can be reviewed without leaving the page. A larger diff starts closed;
@@ -45,7 +45,10 @@ changes can be reviewed without leaving the page. A larger diff starts closed;
 | `enter` | Give the file the whole screen |
 | `c` | Comment on the line, or edit its comment |
 | `x` | Delete the line's comment |
+| `X` | Delete every comment (press twice) |
 | `S` | Send the review |
+| `m` | Mark the changes as reviewed, without sending anything |
+| `b` | Compare with the next base |
 | `r` | Read the changes again |
 | `q` | Go back to the main page, or quit from it |
 
@@ -54,12 +57,46 @@ While you write a comment, `enter` saves it and `esc` cancels.
 `S` pastes your comments into the agent's prompt and submits them. Each comment
 goes with its file, its line number and the line it is about.
 
+### What the changes are compared with
+
+The header says what the changes are compared with, and `b` moves to the next of
+these bases:
+
+- **since start**: the commit that was last when Orbital started. This is where
+  Orbital begins, so that what the agent commits stays in view.
+- **since your last review**: the files as they were when you last sent a review or
+  pressed `m`. Only what the agent did after that is shown.
+- **since main**: where the branch left the main branch (`origin/HEAD`, `main` or
+  `master`). Offered only on a branch with commits of its own.
+- **since the last commit**: what isn't committed yet.
+
+Bases that are the same commit count as one. Before the agent commits, for example,
+the start and the last commit are the same, and `b` offers only the start.
+
+### Reviewed files
+
+Sending a review, or pressing `m`, marks every file on screen as reviewed and
+switches to **since your last review**. The page is empty until the agent changes
+something, and then shows only that.
+
+The other bases still list every change. There, a reviewed file is dimmed, has a `✓`
+and its diff is closed. When the agent changes it again, it loses the mark, and its
+diff opens again unless it is long.
+
 The files and their diffs update on their own as files change. A comment moves
 with the line it is about; if that line is rewritten, the comment is shown above
 the diff instead.
 
-Comments are kept in memory until you send them, so quitting loses any you haven't
-sent.
+Comments you haven't sent, and the last review, are saved in
+`.git/orbital/review.json` and come back the next time Orbital opens in the
+repository. Two Orbital panes on one checkout overwrite each other's saved comments,
+so keep one per checkout. `X` deletes the ones you no longer want, including comments on files that
+are no longer changed.
+
+To read the changes, Orbital writes the work tree to a git tree, through a copy of
+the index kept in the system's temporary directory. The real index isn't touched.
+This stores the contents of changed files in the repository's objects, as `git add`
+would. Untracked files larger than 1 MiB are listed but left out.
 
 ## Develop
 
@@ -75,6 +112,7 @@ The code is a Cargo workspace:
 
 - `src/git` reads the changes by running `git`. It knows nothing about the terminal.
 - `src/review.rs` holds the comments and words the message sent to the agent.
+- `src/saved.rs` keeps the review on disk between runs.
 - `src/ui` draws, and decides nothing.
 - `src/app.rs` holds the state, `src/app/rows.rs` lays out the rows of a screen,
   `src/app/place.rs` keeps the cursor and the comments on their lines as rows
