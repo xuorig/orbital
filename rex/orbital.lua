@@ -1,10 +1,8 @@
 -- Orbital's Rex integration: an action that opens the orbital pane beside
 -- the focused pane and tells it which pane that was.
 --
--- To install, put the orbital binary on your PATH (cargo install --path .),
--- link this file beside your Rex config, and load it from init.lua:
---
---   ln -s /path/to/orbital/rex/orbital.lua ~/.config/rex/orbital.lua
+-- install.sh puts this file beside your Rex config, and the orbital binary
+-- on your PATH. Load it from init.lua:
 --
 --   require("orbital")
 --   rex.bind("ctrl+a>o", "orbital")

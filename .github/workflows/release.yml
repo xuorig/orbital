@@ -1,0 +1,84 @@
+name: Release
+
+# Pushing a tag such as v0.1.0 builds Orbital for every platform install.sh
+# knows, and publishes the archives as a GitHub release. The release is made
+# only once every build has passed, so the latest release always has them all.
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    strategy:
+      matrix:
+        include:
+          - target: aarch64-apple-darwin
+            runner: macos-latest
+          - target: x86_64-apple-darwin
+            runner: macos-latest
+          - target: x86_64-unknown-linux-musl
+            runner: ubuntu-latest
+          - target: aarch64-unknown-linux-musl
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Check that the tag is the version in Cargo.toml
+        run: |
+          grep -qx "version = \"${GITHUB_REF_NAME#v}\"" Cargo.toml || {
+            echo "::error::The tag $GITHUB_REF_NAME isn't the version in Cargo.toml"
+            exit 1
+          }
+
+      - name: Install Rust
+        run: |
+          rustup toolchain install stable --profile minimal --target ${{ matrix.target }}
+          rustup default stable
+
+      - name: Install the musl linker
+        if: contains(matrix.target, 'musl')
+        run: sudo apt-get update && sudo apt-get install -y musl-tools
+
+      - name: Build
+        run: cargo build --release --locked --target ${{ matrix.target }}
+        env:
+          CARGO_PROFILE_RELEASE_STRIP: "true"
+
+      # The archive holds the program and the Lua file, side by side.
+      - name: Archive
+        run: |
+          tar -czf orbital-${{ matrix.target }}.tar.gz \
+            -C "$PWD/target/${{ matrix.target }}/release" orbital \
+            -C "$PWD/rex" orbital.lua
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: orbital-${{ matrix.target }}
+          path: orbital-${{ matrix.target }}.tar.gz
+          if-no-files-found: error
+
+  release:
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Publish the release
+        run: |
+          gh release create "$GITHUB_REF_NAME" dist/*.tar.gz \
+            --repo "$GITHUB_REPOSITORY" \
+            --title "$GITHUB_REF_NAME" \
+            --generate-notes \
+            --verify-tag
+        env:
+          GH_TOKEN: ${{ github.token }}

@@ -15,18 +15,29 @@ agent.
 
 ## Install
 
-You need Rex, git and a Rust toolchain.
+You need Rex and git, on macOS or Linux.
 
 ```sh
-cargo install --path .
-ln -s "$PWD/rex/orbital.lua" ~/.config/rex/orbital.lua
+curl -fsSL https://raw.githubusercontent.com/xuorig/orbital/main/install.sh | sh
 ```
 
-Then load the action from `~/.config/rex/init.lua` and bind it to a key:
+This puts `orbital` in `~/.local/bin`, and `orbital.lua` beside your Rex config.
+Run it again to update. `ORBITAL_INSTALL_DIR` chooses another directory for the
+program, and `ORBITAL_VERSION` a release other than the latest, such as `v0.1.0`.
+
+Then load the action from `~/.config/rex/init.lua`, bind it to a key, and run
+`rex config reload`:
 
 ```lua
 require("orbital")
 rex.bind("ctrl+a>o", "orbital")
+```
+
+To build it yourself instead, with a Rust toolchain, clone the repository and run:
+
+```sh
+cargo install --path .
+ln -s "$PWD/rex/orbital.lua" ~/.config/rex/orbital.lua
 ```
 
 ## Use
@@ -146,4 +157,13 @@ The code is a Cargo workspace:
 ```sh
 cargo test --workspace
 cargo clippy --workspace --all-targets
+```
+
+To release, set the version in `Cargo.toml`, commit, and push a tag of it. The
+tag builds the archives that `install.sh` downloads and publishes them as a GitHub
+release:
+
+```sh
+git tag v0.1.0
+git push origin v0.1.0
 ```
