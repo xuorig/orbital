@@ -156,8 +156,8 @@ pub fn suggestion_for(file: &FileView, finding: Finding) -> Comment {
     let by_text = with_text.min_by_key(|(other, _)| (other.side != anchor.side, other.line.abs_diff(anchor.line)));
     let by_number = || lines.iter().find(|(other, _)| *other == anchor);
     match by_text.or_else(by_number) {
-        Some((anchor, line)) => Comment { anchor: *anchor, quoted: line.to_string(), text },
-        None => Comment { anchor, quoted, text },
+        Some((anchor, line)) => Comment { anchor: *anchor, quoted: line.to_string(), text, from_review: true },
+        None => Comment { anchor, quoted, text, from_review: true },
     }
 }
 
@@ -180,7 +180,7 @@ pub fn place_suggestions(file: &FileView, suggestions: &mut Review) {
     for suggestion in &waiting {
         suggestions.remove(path, suggestion.anchor);
     }
-    for Comment { anchor, quoted, text } in waiting {
+    for Comment { anchor, quoted, text, .. } in waiting {
         let finding = Finding { path: path.to_string(), anchor, quoted, text };
         add_suggestion(suggestions, path, suggestion_for(file, finding));
     }

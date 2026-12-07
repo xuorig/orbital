@@ -68,7 +68,7 @@ mod tests {
         for line in 1..=count {
             let anchor = Anchor { line, side: Side::New };
             let text = format!("comment {line}");
-            review.set("src/a.rs", Comment { anchor, quoted: String::new(), text });
+            review.set("src/a.rs", Comment { anchor, quoted: String::new(), text, from_review: false });
         }
         review
     }
@@ -92,7 +92,7 @@ mod tests {
     fn lists_each_comment_beside_its_location() {
         let mut review = review_of(1);
         let anchor = Anchor { line: 12, side: Side::Old };
-        review.set("b.rs", Comment { anchor, quoted: String::new(), text: "why?".into() });
+        review.set("b.rs", Comment { anchor, quoted: String::new(), text: "why?".into(), from_review: false });
         assert_eq!(
             text(&review, 4),
             [

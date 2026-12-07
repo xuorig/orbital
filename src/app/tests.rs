@@ -1,6 +1,6 @@
 use super::*;
 use crate::git::{Status, parse_diff};
-use crate::review::{Anchor, Side};
+use crate::review::{Anchor, Side, location};
 use crate::providers::{Activity, Recipe};
 use crate::reviewer::Finding;
 use std::time::Instant;
@@ -180,7 +180,7 @@ fn a_hunk_header_takes_no_comment() {
 fn a_comment_whose_line_left_the_diff_is_shown_first() {
     let mut app = app_with_open_diff();
     let anchor = Anchor { line: 40, side: Side::New };
-    app.review.set("a.rs", Comment { anchor, quoted: String::new(), text: "stale".into() });
+    app.review.set("a.rs", Comment { anchor, quoted: String::new(), text: "stale".into(), from_review: false });
     assert_eq!(row_kinds(&app), "chllll");
     assert!(matches!(&app.rows()[0].kind, RowKind::Comment(row) if row.detached));
 }
@@ -799,6 +799,48 @@ fn a_suggestion_is_accepted_edited_or_dismissed() {
 }
 
 #[test]
+fn what_a_review_suggested_is_sent_as_the_reviewers() {
+    let mut app = app_with_open_diff();
+    let on_second = Anchor { line: 2, side: Side::New };
+    let on_third = Anchor { line: 3, side: Side::New };
+    review(&mut app, vec![finding("a.rs", 2, "SECOND", "This shouts."), finding("a.rs", 3, "third", "Third what?")]);
+
+    // Accepted as it is, or edited first, a suggestion is the reviewer's.
+    press(&mut app, &[UP, Command::Accept, DOWN, DOWN, Command::Comment]);
+    type_text(&mut app, " Say which.");
+    app.edit(Edit::Submit);
+    assert!(app.review.get("a.rs", on_second).unwrap().from_review);
+    assert!(app.review.get("a.rs", on_third).unwrap().from_review);
+    // It still is when the comment it became is edited again.
+    app.handle(Command::Comment);
+    type_text(&mut app, " And why.");
+    app.edit(Edit::Submit);
+    let edited = app.review.get("a.rs", on_third).unwrap();
+    assert_eq!((edited.text.as_str(), edited.from_review), ("Third what? Say which. And why.", true));
+
+    // A comment that the user wrote is the user's, until a suggestion is
+    // accepted onto its line.
+    press(&mut app, &[UP, UP, UP, UP, Command::Comment]);
+    type_text(&mut app, "Mine.");
+    app.edit(Edit::Submit);
+    let mine: Vec<_> = app.review.iter().filter(|(_, comment)| !comment.from_review).collect();
+    let [(_, mine)] = mine.as_slice() else { panic!("expected one comment of the user's") };
+    assert_eq!(mine.text, "Mine.");
+    let (on_mine, quoted) = (mine.anchor, mine.quoted.clone());
+    let prompt = app.review.to_prompt();
+    assert!(prompt.starts_with(&format!("Here are my review comments on your changes:\n\n{}\n", location("a.rs", on_mine))));
+    assert!(prompt.contains("Mine.\n\nMore comments follow. They come from an adversarial review"));
+    assert!(prompt.ends_with("a.rs:3\n> third\nThird what? Say which. And why."));
+
+    let finding = Finding { path: "a.rs".to_string(), anchor: on_mine, quoted, text: "This too.".to_string() };
+    review(&mut app, vec![finding]);
+    app.handle(Command::Accept);
+    let both = app.review.get("a.rs", on_mine).unwrap();
+    assert_eq!((both.text.as_str(), both.from_review), ("Mine. This too.", true));
+    assert!(app.review.to_prompt().starts_with("Here are review comments on your changes. They come from"));
+}
+
+#[test]
 fn a_long_suggestion_takes_as_many_rows_as_it_needs() {
     let mut app = app_with_open_diff();
     review(&mut app, vec![finding("a.rs", 2, "SECOND", "one two three four five six seven eight nine ten")]);
@@ -917,7 +959,8 @@ fn n_follows_the_order_of_the_screen_and_skips_what_has_no_row() {
     // screen shows first, and one on a file that is no longer changed.
     review(&mut app, vec![finding("b.rs", 2, "SECOND", "This shouts."), finding("b.rs", 90, "gone();", "Where?")]);
     let anchor = Anchor { line: 1, side: Side::New };
-    app.suggestions.set("a.rs", Comment { anchor, quoted: "x".into(), text: "On a file that went away.".into() });
+    let text = "On a file that went away.".into();
+    app.suggestions.set("a.rs", Comment { anchor, quoted: "x".into(), text, from_review: true });
     assert_eq!(row_kinds(&app), "fsshlllsl");
 
     assert_eq!(selected(&app), 1);

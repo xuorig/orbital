@@ -28,6 +28,9 @@ pub struct Comment {
     /// it can find the line even after the numbers shift.
     pub quoted: String,
     pub text: String,
+    /// Whether the comment, or some of it, is what a reviewing agent
+    /// suggested, and not all the user's own.
+    pub from_review: bool,
 }
 
 /// The comments written so far, by file. Each line has at most one.
@@ -99,20 +102,45 @@ impl Review {
     }
 
     /// The review as a message for the agent: each comment under the file
-    /// and line it is about, with that line quoted.
+    /// and line it is about, with that line quoted. The user's own come
+    /// first. The ones from a reviewing agent follow, and are said to be
+    /// that agent's, so that they aren't taken for the user's word.
     pub fn to_prompt(&self) -> String {
-        let mut prompt = String::from("Here are my review comments on your changes:\n");
-        for (path, comment) in self.iter() {
-            prompt += &format!("\n{}\n", location(path, comment.anchor));
-            let quoted = comment.quoted.trim();
-            if !quoted.is_empty() {
-                prompt += &format!("> {quoted}\n");
-            }
-            prompt += &format!("{}\n", comment.text);
+        const FROM_REVIEW: &str = "\
+They come from an adversarial review of your changes by a second agent, and not from me. I accepted them, \
+and may have edited them. Check each against the code before you act on it:\n";
+        let (from_review, mine): (Vec<_>, Vec<_>) = self.iter().partition(|(_, comment)| comment.from_review);
+        let mut prompt = String::new();
+        if !mine.is_empty() {
+            prompt += "Here are my review comments on your changes:\n";
+            prompt += &written(&mine);
+        }
+        if !from_review.is_empty() {
+            prompt += match mine.is_empty() {
+                true => "Here are review comments on your changes. ",
+                false => "\nMore comments follow. ",
+            };
+            prompt += FROM_REVIEW;
+            prompt += &written(&from_review);
         }
         prompt.truncate(prompt.trim_end().len());
         prompt
     }
+}
+
+/// Each of `comments` under the file and line it is about, with that line
+/// quoted.
+fn written(comments: &[(&str, &Comment)]) -> String {
+    let mut written = String::new();
+    for (path, comment) in comments {
+        written += &format!("\n{}\n", location(path, comment.anchor));
+        let quoted = comment.quoted.trim();
+        if !quoted.is_empty() {
+            written += &format!("> {quoted}\n");
+        }
+        written += &format!("{}\n", comment.text);
+    }
+    written
 }
 
 /// Finds where a line has gone: the line nearest to `anchor`, on the same
@@ -200,6 +228,7 @@ mod tests {
             anchor: Anchor { line, side },
             quoted: quoted.to_string(),
             text: text.to_string(),
+            from_review: false,
         }
     }
 
@@ -303,6 +332,28 @@ Why remove it?
 src/main.rs:12
 > let x = 1;
 Name this."
+        );
+    }
+
+    #[test]
+    fn comments_from_a_review_are_not_sent_as_the_users() {
+        let suggested = |line, text| Comment { from_review: true, ..comment(line, Side::New, "", text) };
+        let mut review = Review::default();
+        review.set("a.rs", suggested(3, "This can overflow."));
+        review.set("b.rs", suggested(9, "This is never closed."));
+        let from_review = "They come from an adversarial review of your changes by a second agent, and not from me. \
+I accepted them, and may have edited them. Check each against the code before you act on it:";
+        let theirs = "a.rs:3\nThis can overflow.\n\nb.rs:9\nThis is never closed.";
+        assert_eq!(review.to_prompt(), format!("Here are review comments on your changes. {from_review}\n\n{theirs}"));
+
+        // The user's own come first, whatever file they are on.
+        review.set("b.rs", comment(1, Side::New, "", "Name this."));
+        assert_eq!(
+            review.to_prompt(),
+            format!(
+                "Here are my review comments on your changes:\n\nb.rs:1\nName this.\n\n\
+                 More comments follow. {from_review}\n\n{theirs}"
+            )
         );
     }
 }

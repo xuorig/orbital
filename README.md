@@ -116,7 +116,7 @@ agent's reasons for thinking the change is right.
    takes a few minutes.
 3. What it finds is shown under the lines it is about, as suggestions. The cursor
    goes to the first, and `n` goes from one to the next. On a suggestion, `a`
-   accepts it as a comment of yours, `c` accepts it and lets you edit it, and `x`
+   accepts it as a comment, `c` accepts it and lets you edit it, and `x`
    dismisses it.
 
 A line under the header says where the review stands. While the review is awaited
@@ -126,7 +126,10 @@ what that agent is doing, such as the file it is reading. Afterwards it says how
 many comments the agent suggested and how many are left to deal with.
 
 Only comments are sent. `S` sends the suggestions you accepted with the comments
-you wrote, and drops the rest. A new review replaces the suggestions of the last.
+you wrote, and drops the rest. Your own comments come first. The ones that began as
+suggestions follow, and the agent is told that they come from an adversarial review
+by a second agent, and to check each before acting on it, so that it doesn't take
+the reviewer's word for yours. A new review replaces the suggestions of the last.
 
 Orbital can review with Claude Code's `claude`, with [Codex](https://openai.com/codex)'s
 `codex` and with [Antigravity](https://antigravity.google)'s `agy`. When more than one

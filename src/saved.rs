@@ -34,6 +34,10 @@ pub struct SavedComment {
     pub side: SavedSide,
     pub quoted: String,
     pub text: String,
+    /// Whether some of the comment is what a reviewing agent suggested.
+    /// A suggestion is, whether the file says so or not.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub from_review: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -55,12 +59,12 @@ impl Saved {
 
     /// The comments as a review.
     pub fn review(&self) -> Review {
-        review_of(&self.comments)
+        review_of(&self.comments, false)
     }
 
     /// The suggested comments, held as a review holds its comments.
     pub fn suggestions(&self) -> Review {
-        review_of(&self.suggestions)
+        review_of(&self.suggestions, true)
     }
 
     pub fn to_json(&self) -> String {
@@ -80,12 +84,14 @@ fn saved_comments(review: &Review) -> Vec<SavedComment> {
         },
         quoted: comment.quoted.clone(),
         text: comment.text.clone(),
+        from_review: comment.from_review,
     });
     comments.collect()
 }
 
-/// Kept comments as a review.
-fn review_of(comments: &[SavedComment]) -> Review {
+/// Kept comments as a review. With `suggested`, they are all from a
+/// reviewing agent.
+fn review_of(comments: &[SavedComment], suggested: bool) -> Review {
     let mut review = Review::default();
     for saved in comments {
         let side = match saved.side {
@@ -93,7 +99,8 @@ fn review_of(comments: &[SavedComment]) -> Review {
             SavedSide::New => Side::New,
         };
         let anchor = Anchor { line: saved.line, side };
-        let comment = Comment { anchor, quoted: saved.quoted.clone(), text: saved.text.clone() };
+        let from_review = suggested || saved.from_review;
+        let comment = Comment { anchor, quoted: saved.quoted.clone(), text: saved.text.clone(), from_review };
         review.set(&saved.path, comment);
     }
     review
@@ -158,13 +165,14 @@ mod tests {
     fn a_review_comes_back_as_it_was_saved() {
         let mut review = Review::default();
         let anchor = Anchor { line: 4, side: Side::Old };
-        review.set("a.rs", Comment { anchor, quoted: "use old;".into(), text: "Why?".into() });
+        review.set("a.rs", Comment { anchor, quoted: "use old;".into(), text: "Why?".into(), from_review: false });
         let anchor = Anchor { line: 9, side: Side::New };
-        review.set("b.rs", Comment { anchor, quoted: "x".into(), text: "Name this.".into() });
+        review.set("b.rs", Comment { anchor, quoted: "x".into(), text: "Name this.".into(), from_review: true });
 
         let mut suggestions = Review::default();
         let anchor = Anchor { line: 9, side: Side::New };
-        suggestions.set("b.rs", Comment { anchor, quoted: "x".into(), text: "This can overflow.".into() });
+        let text = "This can overflow.".into();
+        suggestions.set("b.rs", Comment { anchor, quoted: "x".into(), text, from_review: true });
 
         let saved = Saved::new(&review, &suggestions, Some("abc"), Some("agy"));
         let read: Saved = serde_json::from_str(&saved.to_json()).unwrap();
@@ -175,6 +183,24 @@ mod tests {
         assert_eq!(back.iter().collect::<Vec<_>>(), review.iter().collect::<Vec<_>>());
         let back = read.suggestions();
         assert_eq!(back.iter().collect::<Vec<_>>(), suggestions.iter().collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn a_suggestion_is_from_a_review_whether_or_not_the_file_says_so() {
+        // As an Orbital that didn't keep where a comment was from wrote it.
+        let kept = |text: &str| format!(r#"{{"path":"a.rs","line":1,"side":"new","quoted":"","text":"{text}"}}"#);
+        let json = format!(r#"{{"comments":[{}],"suggestions":[{}]}}"#, kept("Mine."), kept("Suggested."));
+        let saved: Saved = serde_json::from_str(&json).unwrap();
+        let from_review = |review: Review| review.iter().map(|(_, comment)| comment.from_review).collect::<Vec<_>>();
+        assert_eq!(from_review(saved.review()), [false]);
+        assert_eq!(from_review(saved.suggestions()), [true]);
+
+        // A comment of the user's is kept as it was before.
+        let again = Saved::new(&saved.review(), &Review::default(), None, None).to_json();
+        assert!(!again.contains("from_review"));
+        let accepted = Saved::new(&saved.suggestions(), &Review::default(), None, None);
+        assert!(accepted.to_json().contains(r#""from_review": true"#));
+        assert_eq!(from_review(accepted.review()), [true]);
     }
 
     #[test]

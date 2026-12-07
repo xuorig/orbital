@@ -408,7 +408,7 @@ impl App {
                 // finding is kept for when the file shows again.
                 None if self.review_paths.contains(&path) => {
                     self.unplaced.insert(path.clone());
-                    Comment { anchor: finding.anchor, quoted: finding.quoted, text: finding.text }
+                    Comment { anchor: finding.anchor, quoted: finding.quoted, text: finding.text, from_review: true }
                 }
                 None => {
                     elsewhere += 1;
@@ -762,7 +762,11 @@ impl App {
             match text.trim() {
                 "" => self.review.remove(&path, anchor),
                 text => {
-                    let comment = Comment { anchor, quoted, text: text.to_string() };
+                    // What began as a suggestion is still the reviewer's
+                    // once it is edited, and so is a comment that already
+                    // held one.
+                    let from_review = suggested || self.review.get(&path, anchor).is_some_and(|held| held.from_review);
+                    let comment = Comment { anchor, quoted, text: text.to_string(), from_review };
                     self.review.set(&path, comment);
                 }
             }
@@ -795,7 +799,8 @@ impl App {
     }
 
     /// Takes the suggestion on the selected line into the review, as a
-    /// comment like any other. It goes after a comment the line already has.
+    /// comment that is sent as the reviewer's. It goes after a comment the
+    /// line already has, which is then sent as the reviewer's with it.
     fn accept_suggestion(&mut self) {
         let suggested = self.selected_place().and_then(|place| {
             let suggestion = self.suggestions.get(&place.path, place.kind.anchor()?)?.clone();
@@ -807,7 +812,10 @@ impl App {
         let anchor = suggestion.anchor;
         self.suggestions.remove(&path, anchor);
         let comment = match self.review.get(&path, anchor) {
-            Some(comment) => Comment { text: format!("{} {}", comment.text, suggestion.text), ..comment.clone() },
+            Some(comment) => {
+                let text = format!("{} {}", comment.text, suggestion.text);
+                Comment { text, from_review: true, ..comment.clone() }
+            }
             None => suggestion,
         };
         self.review.set(&path, comment);
