@@ -2,6 +2,8 @@
 //! nothing else: what a key does lives in `app`, and what changed in `git`.
 
 mod comment_summary;
+mod picker;
+mod review_status;
 mod rows;
 mod screen;
 mod theme;
@@ -10,6 +12,7 @@ use std::path::Path;
 
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Layout, Rect};
+use ratatui::style::Style;
 use ratatui::text::{Line, Span};
 use ratatui::widgets::Paragraph;
 
@@ -21,24 +24,35 @@ use crate::review::comment_count;
 type Hints = &'static [(&'static str, &'static str)];
 
 pub fn draw(frame: &mut Frame, app: &mut App) {
-    let [header, top_rule, body, bottom_rule, footer] = Layout::vertical([
+    // A review by another agent has a row of its own under the header, for
+    // as long as there is something to say about one.
+    let review_status = review_status::of(app);
+    let [header, top_rule, status, body, bottom_rule, footer] = Layout::vertical([
         Constraint::Length(1),
         Constraint::Length(1),
+        Constraint::Length(review_status.is_some() as u16),
         Constraint::Min(0),
         Constraint::Length(1),
         Constraint::Length(1),
     ])
     .areas(frame.area());
+    // While a review is awaited, the rules take the colour of the bar that
+    // says so, and the three of them frame the page.
+    let rule_style = if app.reviewing.is_some() { theme::SUGGESTION } else { theme::RULE };
     for rule in [top_rule, bottom_rule] {
-        draw_rule(frame, rule);
+        draw_rule(frame, rule, rule_style);
     }
 
+    // How wide the screen is decides how many rows a suggestion takes.
+    app.set_columns(body.width as usize);
     let view = &*app;
     let screen = screen::of(view);
     let rows = view.rows();
 
     // The main page shares the screen with a summary of the comments, which
-    // sits right under the last file.
+    // sits right under the last file. What is drawn over the page has all
+    // of the room between the rules.
+    let whole_body = body;
     let (body, summary) = match view.focus {
         Some(_) => (body, Rect::default()),
         None => {
@@ -65,12 +79,19 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
     if rows.is_empty() {
         draw_message(frame, body, &screen.empty_message);
     } else {
-        rows::render(frame, body, &rows, cursor, screen.indent, &view.review);
+        rows::render(frame, body, &rows, cursor, screen.indent, &view.review, &view.suggestions);
     }
     if view.focus.is_none() {
         comment_summary::render(frame, summary, &view.review);
     }
+    if let Some((reviewers, selected)) = view.picker() {
+        let author = view.agent.as_ref().and_then(|agent| agent.program());
+        picker::render(frame, whole_body, reviewers, selected, author);
+    }
     draw_header(frame, header, screen.title, view);
+    if let Some(review_status) = &review_status {
+        review_status::render(frame, status, review_status);
+    }
     draw_footer(frame, footer, screen.hints, view.notice.as_ref());
 
     app.set_window(height, cursor.offset);
@@ -106,9 +127,9 @@ fn draw_header(frame: &mut Frame, area: Rect, title: Line, app: &App) {
 
 /// A thin line across the pane, which sets the page apart from the header
 /// and the footer.
-fn draw_rule(frame: &mut Frame, area: Rect) {
+fn draw_rule(frame: &mut Frame, area: Rect, style: Style) {
     let rule = "─".repeat(area.width as usize);
-    frame.render_widget(Line::styled(rule, theme::RULE), area);
+    frame.render_widget(Line::styled(rule, style), area);
 }
 
 fn agent_label(agent: &Agent) -> Vec<Span<'static>> {
@@ -128,17 +149,20 @@ fn draw_footer(frame: &mut Frame, area: Rect, hints: Hints, notice: Option<&Noti
     let line = match notice {
         Some(Notice::Error(error)) => Line::styled(format!(" {error}"), theme::ERROR),
         Some(Notice::Info(message)) => Line::raw(format!(" {message}")),
-        None => {
-            let spans = hints.iter().flat_map(|(keys, action)| {
-                [
-                    Span::styled(format!(" {keys}"), theme::KEY),
-                    Span::styled(format!(" {action} "), theme::DIM),
-                ]
-            });
-            Line::from(spans.collect::<Vec<_>>())
-        }
+        None => Line::from(hint_spans(hints)),
     };
     frame.render_widget(line, area);
+}
+
+/// Key hints, each as its keys and then what they do.
+fn hint_spans(hints: Hints) -> Vec<Span<'static>> {
+    let spans = hints.iter().flat_map(|(keys, action)| {
+        [
+            Span::styled(format!(" {keys}"), theme::KEY),
+            Span::styled(format!(" {action} "), theme::DIM),
+        ]
+    });
+    spans.collect()
 }
 
 /// Fills a screen that has nothing to list with a short explanation.

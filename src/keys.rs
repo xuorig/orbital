@@ -23,6 +23,12 @@ pub enum Command {
     DeleteAllComments,
     /// Send the review to the agent.
     Send,
+    /// Have another agent review the changes, and suggest comments.
+    Review,
+    /// Take the suggestion on the selected line as a comment.
+    Accept,
+    /// Go to the next suggestion.
+    NextSuggestion,
     /// Take the changes on screen as reviewed, without sending anything.
     MarkReviewed,
     /// Compare the changes with the next base.
@@ -40,6 +46,19 @@ pub enum Edit {
     /// Save the comment.
     Submit,
     /// Stop writing and keep what was there before.
+    Cancel,
+}
+
+/// What a key press does while a reviewer is being picked.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Pick {
+    Up,
+    Down,
+    /// Take the reviewer with this number, counted from 1.
+    Number(usize),
+    /// Take the selected reviewer.
+    Choose,
+    /// Don't review after all.
     Cancel,
 }
 
@@ -92,6 +111,9 @@ impl Keymap {
             KeyCode::Char('x') => Command::DeleteComment,
             KeyCode::Char('X') => Command::DeleteAllComments,
             KeyCode::Char('S') => Command::Send,
+            KeyCode::Char('R') => Command::Review,
+            KeyCode::Char('a') => Command::Accept,
+            KeyCode::Char('n') => Command::NextSuggestion,
             KeyCode::Char('m') => Command::MarkReviewed,
             KeyCode::Char('b') => Command::CycleBase,
             _ => return None,
@@ -121,9 +143,38 @@ pub fn edit(key: KeyEvent) -> Option<Edit> {
     Some(edit)
 }
 
+/// Reads a key press while a reviewer is being picked.
+pub fn pick(key: KeyEvent) -> Option<Pick> {
+    let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+    let pick = match key.code {
+        KeyCode::Char('c') if ctrl => Pick::Cancel,
+        _ if ctrl => return None,
+        KeyCode::Char('j') | KeyCode::Down => Pick::Down,
+        KeyCode::Char('k') | KeyCode::Up => Pick::Up,
+        KeyCode::Enter => Pick::Choose,
+        KeyCode::Esc | KeyCode::Char('q') => Pick::Cancel,
+        KeyCode::Char(digit @ '1'..='9') => Pick::Number(digit as usize - '0' as usize),
+        _ => return None,
+    };
+    Some(pick)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn keys_pick_a_reviewer() {
+        let plain = |key| KeyEvent::new(key, KeyModifiers::NONE);
+        assert_eq!(pick(plain(KeyCode::Char('j'))), Some(Pick::Down));
+        assert_eq!(pick(plain(KeyCode::Up)), Some(Pick::Up));
+        assert_eq!(pick(plain(KeyCode::Char('2'))), Some(Pick::Number(2)));
+        assert_eq!(pick(plain(KeyCode::Char('0'))), None);
+        assert_eq!(pick(plain(KeyCode::Enter)), Some(Pick::Choose));
+        assert_eq!(pick(plain(KeyCode::Esc)), Some(Pick::Cancel));
+        // Other keys do nothing, and don't reach the page behind.
+        assert_eq!(pick(plain(KeyCode::Char('S'))), None);
+    }
 
     fn press(keymap: &mut Keymap, key: char) -> Option<Command> {
         keymap.command(KeyEvent::new(KeyCode::Char(key), KeyModifiers::NONE))
@@ -149,7 +200,8 @@ mod tests {
         let mut keymap = Keymap::default();
         assert_eq!(press(&mut keymap, 'z'), None);
         assert_eq!(press(&mut keymap, 'a'), Some(Command::ToggleFold));
-        assert_eq!(press(&mut keymap, 'a'), None);
+        // An a with no z before it accepts a suggestion.
+        assert_eq!(press(&mut keymap, 'a'), Some(Command::Accept));
         let tab = KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE);
         assert_eq!(keymap.command(tab), Some(Command::ToggleFold));
         // A g doesn't complete a z.

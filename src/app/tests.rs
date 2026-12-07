@@ -1,6 +1,9 @@
 use super::*;
 use crate::git::{Status, parse_diff};
 use crate::review::{Anchor, Side};
+use crate::providers::{Activity, Recipe};
+use crate::reviewer::Finding;
+use std::time::Instant;
 
 const DIFF: &str = "\
 @@ -1,3 +1,3 @@
@@ -89,6 +92,7 @@ fn row_kinds(app: &App) -> String {
             RowKind::Line(_) => 'l',
             RowKind::Comment(comment) if comment.editing => 'e',
             RowKind::Comment(_) => 'c',
+            RowKind::Suggestion(_) => 's',
         })
         .collect()
 }
@@ -603,4 +607,492 @@ fn the_cursor_passes_over_the_gap_between_files() {
     assert_eq!(selected(&app), 7);
     app.handle(UP);
     assert_eq!(selected(&app), 5);
+}
+
+/// A finding on a line of the new file, as a reviewer would report it.
+fn finding(path: &str, line: u32, quoted: &str, text: &str) -> Finding {
+    let anchor = Anchor { line, side: Side::New };
+    Finding { path: path.to_string(), anchor, quoted: quoted.to_string(), text: text.to_string() }
+}
+
+/// Gives the app a finished review with these findings.
+fn review(app: &mut App, findings: Vec<Finding>) {
+    app.reviewed(Ok(Outcome { reviewer: "Tester", findings }));
+}
+
+/// An installed agent that can review, which is never run.
+fn reviewer(name: &'static str, program: &'static str) -> Reviewer {
+    let recipe = Recipe {
+        command: |program, _, _| std::process::Command::new(program),
+        activity: |_| None,
+        answer: |_, _| bail!("unused"),
+    };
+    Reviewer { name, program, path: PathBuf::from("/nonexistent").join(program), recipe, dirs: Vec::new() }
+}
+
+fn notice(app: &App) -> &str {
+    match &app.notice {
+        Some(Notice::Info(message) | Notice::Error(message)) => message,
+        None => "",
+    }
+}
+
+#[test]
+fn a_review_starts_without_a_summary_when_there_is_no_agent_to_ask() {
+    let mut app = app_with_open_diff();
+    app.handle(DOWN);
+    comment(&mut app, "Why?");
+    // Until the installed agents are found, there is none to review with.
+    app.handle(Command::Review);
+    assert_eq!(app.reviewing, None);
+    assert_eq!(notice(&app), "Still finding out which agents are installed. Press R again in a moment.");
+
+    // The only one installed reviews, without being picked.
+    app.set_reviewers(vec![reviewer("Tester", "tester")]);
+    app.handle(Command::Review);
+    assert!(app.picker().is_none());
+    assert!(matches!(app.reviewing, Some(Reviewing::Reviewer { name: "Tester", .. })));
+    assert_eq!(notice(&app), "Reviewing without a summary of the work: there is no agent pane to ask.");
+
+    // What the reviewer says it is doing is kept for the screen.
+    app.reviewer_doing(Activity::Reading("a.rs".to_string()));
+    let reading = Some(Activity::Reading("a.rs".to_string()));
+    assert!(matches!(&app.reviewing, Some(Reviewing::Reviewer { doing, .. }) if *doing == reading));
+
+    let request = app.take_review_request().unwrap();
+    assert_eq!(request.reviewer.program, "tester");
+    let [changes] = request.changes.as_slice() else { panic!("expected the changes to one file") };
+    assert_eq!(changes.path, "a.rs");
+    assert!(changes.text.starts_with("=== a.rs (modified)\n@@ -1,3 +1,3 @@\n1 1   first\n"));
+    assert_eq!(request.summary, None);
+    assert_eq!(request.comments, ["a.rs:1: Why?"]);
+    // The request is handed over once, and a second review doesn't start
+    // while the first is under way.
+    assert!(app.take_review_request().is_none());
+    app.handle(Command::Review);
+    assert_eq!(notice(&app), "A review is already under way.");
+    assert!(app.take_review_request().is_none());
+}
+
+#[test]
+fn there_is_nothing_to_review_without_changes() {
+    let mut app = app_with(Vec::new());
+    app.handle(Command::Review);
+    assert_eq!(app.reviewing, None);
+    assert!(app.take_review_request().is_none());
+}
+
+#[test]
+fn a_review_that_waits_for_the_summary_starts_when_asked_again() {
+    let mut app = app_with_open_diff();
+    app.reviewer = Some(reviewer("Tester", "tester"));
+    app.reviewing = Some(Reviewing::Summary { agent: "claude".to_string(), since: Instant::now() });
+    app.handle(Command::Review);
+    assert!(matches!(app.reviewing, Some(Reviewing::Reviewer { name: "Tester", .. })));
+    assert!(app.take_review_request().is_some());
+}
+
+#[test]
+fn findings_become_suggestions_under_their_lines() {
+    let mut app = app_with_open_diff();
+    app.reviewing = Some(Reviewing::Reviewer { name: "Tester", since: Instant::now(), doing: None });
+    review(
+        &mut app,
+        vec![
+            // The number is wrong, and the text has space around it.
+            finding("a.rs", 40, "  SECOND ", "This shouts."),
+            // The text is wrong, and the number is right.
+            finding("./a.rs", 3, "3rd", "Third what?"),
+            // Neither is a line of the diff.
+            finding("a.rs", 90, "gone();", "Where did this go?"),
+            finding("other.rs", 1, "x", "Not a changed file."),
+        ],
+    );
+    assert_eq!(app.reviewing, None);
+    // The one about no line of the diff comes first, under a row that
+    // says which line it is about.
+    assert_eq!(row_kinds(&app), "sshlllsls");
+    assert!(matches!(&app.rows()[0].kind, RowKind::Suggestion(row) if row.detached && row.first && row.text.is_empty()));
+    assert!(matches!(&app.rows()[1].kind, RowKind::Suggestion(row) if row.detached && row.text == "Where did this go?"));
+    assert_eq!(app.last_review, Some(Reviewed::Suggested { reviewer: "Tester", count: 3, elsewhere: 1 }));
+    // The cursor is on the first of them, as the screen shows them.
+    assert_eq!(selected(&app), 0);
+    assert!(app.on_suggestion());
+    let suggestion = app.suggestions.get("a.rs", Anchor { line: 2, side: Side::New }).unwrap();
+    assert_eq!((suggestion.quoted.as_str(), suggestion.text.as_str()), ("SECOND", "This shouts."));
+    // Suggestions are no part of the review.
+    assert!(app.review.is_empty());
+
+    // The next review's findings take their place.
+    review(&mut app, Vec::new());
+    assert_eq!(row_kinds(&app), "hllll");
+    assert_eq!(app.last_review, Some(Reviewed::Suggested { reviewer: "Tester", count: 0, elsewhere: 0 }));
+}
+
+#[test]
+fn a_review_that_fails_says_so_and_keeps_the_suggestions() {
+    let mut app = app_with_open_diff();
+    review(&mut app, vec![finding("a.rs", 2, "SECOND", "This shouts.")]);
+    app.reviewing = Some(Reviewing::Reviewer { name: "Antigravity", since: Instant::now(), doing: None });
+    app.reviewed(Err(anyhow::anyhow!("Antigravity printed nothing")));
+    assert_eq!(app.reviewing, None);
+    assert_eq!(app.last_review, Some(Reviewed::Failed("Antigravity printed nothing".to_string())));
+    assert_eq!(app.suggestions.len(), 1);
+
+    // Another review starts with a clean slate.
+    app.set_reviewers(vec![reviewer("Tester", "tester")]);
+    app.handle(Command::Review);
+    assert_eq!(app.last_review, None);
+}
+
+#[test]
+fn a_suggestion_is_accepted_edited_or_dismissed() {
+    let mut app = app_with_open_diff();
+    let on_second = Anchor { line: 2, side: Side::New };
+    let on_third = Anchor { line: 3, side: Side::New };
+    let findings = || vec![finding("a.rs", 2, "SECOND", "This shouts."), finding("a.rs", 3, "third", "Third what?")];
+    review(&mut app, findings());
+    assert_eq!(row_kinds(&app), "hlllsls");
+    assert_eq!(selected(&app), 4);
+
+    // Accepted from its line, a suggestion becomes a comment.
+    press(&mut app, &[UP, Command::Accept]);
+    assert_eq!(row_kinds(&app), "hlllcls");
+    assert_eq!(selected(&app), 4);
+    assert_eq!(app.review.get("a.rs", on_second).unwrap().text, "This shouts.");
+    assert!(app.suggestions.get("a.rs", on_second).is_none());
+    app.handle(Command::Accept);
+    assert_eq!(notice(&app), "There is no suggestion on this line.");
+
+    // Dismissed, the other one is gone, and the cursor is on its line.
+    press(&mut app, &[DOWN, DOWN]);
+    assert!(app.on_suggestion());
+    app.handle(Command::DeleteComment);
+    assert_eq!(row_kinds(&app), "hlllcl");
+    assert_eq!(selected(&app), 5);
+    assert!(app.suggestions.is_empty());
+    assert_eq!(app.review.len(), 1);
+
+    // Edited, a suggestion is a comment once it is saved, and still a
+    // suggestion when the edit is cancelled.
+    review(&mut app, findings());
+    assert_eq!(row_kinds(&app), "hlllcsls");
+    assert_eq!(selected(&app), 5);
+    press(&mut app, &[DOWN, DOWN, Command::Comment]);
+    assert_eq!(row_kinds(&app), "hlllcsle");
+    app.edit(Edit::Cancel);
+    assert_eq!(row_kinds(&app), "hlllcsls");
+    assert_eq!(app.suggestions.len(), 2);
+    assert!(app.on_suggestion());
+    app.handle(Command::Comment);
+    type_text(&mut app, " Say which.");
+    app.edit(Edit::Submit);
+    assert_eq!(row_kinds(&app), "hlllcslc");
+    assert_eq!(app.review.get("a.rs", on_third).unwrap().text, "Third what? Say which.");
+
+    // Accepted onto a line that has a comment, it goes after the comment.
+    press(&mut app, &[UP, UP, Command::Accept]);
+    assert_eq!(row_kinds(&app), "hlllclc");
+    assert_eq!(app.review.get("a.rs", on_second).unwrap().text, "This shouts. This shouts.");
+    assert!(app.suggestions.is_empty());
+}
+
+#[test]
+fn a_long_suggestion_takes_as_many_rows_as_it_needs() {
+    let mut app = app_with_open_diff();
+    review(&mut app, vec![finding("a.rs", 2, "SECOND", "one two three four five six seven eight nine ten")]);
+    assert_eq!(row_kinds(&app), "hlllsl");
+
+    // The marker, two line numbers and the signs take eleven columns, and
+    // leave the text twenty.
+    assert!(app.on_suggestion());
+    app.set_columns(31);
+    assert_eq!(row_kinds(&app), "hlllsssl");
+    let texts: Vec<&str> = app.rows().iter().filter_map(|row| match &row.kind {
+        RowKind::Suggestion(row) => Some(row.text),
+        _ => None,
+    }).collect();
+    assert_eq!(texts, ["one two three four", "five six seven eight", "nine ten"]);
+    // The cursor is still on the suggestion, and any of its rows accepts it.
+    assert!(app.on_suggestion());
+    press(&mut app, &[DOWN, DOWN, Command::Accept]);
+    assert_eq!(row_kinds(&app), "hlllcl");
+}
+
+#[test]
+fn suggestions_move_with_their_lines() {
+    let mut app = app_with_open_diff();
+    review(&mut app, vec![finding("a.rs", 2, "SECOND", "This shouts.")]);
+    assert!(app.on_suggestion());
+
+    reread(&mut app, vec![(change("a.rs"), parse_diff(DIFF_WITH_TWO_MORE_LINES))]);
+    assert_eq!(row_kinds(&app), "hlllllsl");
+    assert_eq!(selected(&app), 6);
+    assert!(app.suggestions.get("a.rs", Anchor { line: 4, side: Side::New }).is_some());
+}
+
+#[test]
+fn n_goes_from_one_suggestion_to_the_next_and_opens_what_hides_it() {
+    let mut app = app_with(vec![("a.rs", parse_diff(DIFF)), ("b.rs", long_diff()), ("c.rs", parse_diff(DIFF))]);
+    assert_eq!(row_kinds(&app), "fhllll ffhllll");
+    app.handle(Command::NextSuggestion);
+    assert_eq!(notice(&app), "There are no suggestions. Press R to have the changes reviewed.");
+
+    review(
+        &mut app,
+        vec![
+            finding("a.rs", 2, "SECOND", "This shouts."),
+            finding("a.rs", 3, "third", "Third what?"),
+            finding("b.rs", 7, "line 7", "Seven?"),
+        ],
+    );
+    let on = |app: &App| match place_at(&app.rows(), selected(app)) {
+        Some(Place { path, kind: PlaceKind::Suggestion(anchor) }) => (path, anchor.line),
+        other => panic!("not on a suggestion: {other:?}"),
+    };
+    // The cursor is on the first one, and the long diff is still closed.
+    assert_eq!(on(&app), ("a.rs".to_string(), 2));
+    assert_eq!(row_kinds(&app), "fhlllsls ffhllll");
+    app.handle(Command::NextSuggestion);
+    assert_eq!(on(&app), ("a.rs".to_string(), 3));
+    // The next is in a diff that is closed, which opens.
+    app.handle(Command::NextSuggestion);
+    assert_eq!(on(&app), ("b.rs".to_string(), 7));
+    assert!(app.files[1].is_open());
+    // After the last comes the first.
+    app.handle(Command::NextSuggestion);
+    assert_eq!(on(&app), ("a.rs".to_string(), 2));
+
+    // From a line, the suggestion under it is the next one.
+    app.handle(UP);
+    app.handle(Command::NextSuggestion);
+    assert_eq!(on(&app), ("a.rs".to_string(), 2));
+
+    // A file that has the screen gives it to the next suggestion's file.
+    press(&mut app, &[Command::NextSuggestion, Command::Open, Command::NextSuggestion]);
+    assert_eq!(app.focus.as_ref().map(|focus| focus.path.as_str()), Some("b.rs"));
+    assert_eq!(on(&app), ("b.rs".to_string(), 7));
+}
+
+#[test]
+fn a_draft_from_a_suggestion_outlives_the_next_review() {
+    let mut app = app_with_open_diff();
+    let on_second = Anchor { line: 2, side: Side::New };
+    review(&mut app, vec![finding("a.rs", 2, "SECOND", "This shouts.")]);
+    press(&mut app, &[Command::NextSuggestion, Command::Comment]);
+    type_text(&mut app, " Lower it.");
+
+    // Another review ends meanwhile, with a suggestion on the same line.
+    review(&mut app, vec![finding("a.rs", 2, "SECOND", "Why capitals?")]);
+    assert_eq!(row_kinds(&app), "hlllesl");
+    app.edit(Edit::Submit);
+    assert_eq!(app.review.get("a.rs", on_second).unwrap().text, "This shouts. Lower it.");
+    assert_eq!(app.suggestions.get("a.rs", on_second).unwrap().text, "Why capitals?");
+}
+
+#[test]
+fn going_to_a_suggestion_shows_all_of_its_rows() {
+    let mut app = app_with_open_diff();
+    review(&mut app, vec![finding("a.rs", 3, "third", "one two three four five six seven eight nine ten")]);
+    app.set_columns(31);
+    assert_eq!(row_kinds(&app), "hllllsss");
+
+    // A window of five rows shows the suggestion's first row with a line
+    // to spare, and scrolls to show the two after it.
+    app.set_window(5, 0);
+    app.handle(Command::NextSuggestion);
+    assert_eq!(app.cursor(), Cursor { selected: 5, offset: 3 });
+
+    // In a window too short for them all, the first row stays in sight.
+    app.set_window(2, 0);
+    app.handle(Command::NextSuggestion);
+    assert_eq!(app.cursor(), Cursor { selected: 5, offset: 5 });
+}
+
+#[test]
+fn n_follows_the_order_of_the_screen_and_skips_what_has_no_row() {
+    let mut app = app_with(vec![("b.rs", parse_diff(DIFF))]);
+    // One on a line of the diff, one on a line that isn't in it, which the
+    // screen shows first, and one on a file that is no longer changed.
+    review(&mut app, vec![finding("b.rs", 2, "SECOND", "This shouts."), finding("b.rs", 90, "gone();", "Where?")]);
+    let anchor = Anchor { line: 1, side: Side::New };
+    app.suggestions.set("a.rs", Comment { anchor, quoted: "x".into(), text: "On a file that went away.".into() });
+    assert_eq!(row_kinds(&app), "fsshlllsl");
+
+    assert_eq!(selected(&app), 1);
+    app.handle(Command::NextSuggestion);
+    assert_eq!(selected(&app), 7);
+    app.handle(Command::NextSuggestion);
+    assert_eq!(selected(&app), 1);
+
+    // The one with no row is counted apart, and when it is the only one
+    // left, n says where it is.
+    assert_eq!(app.suggestion_counts(), (2, 1));
+    press(&mut app, &[Command::DeleteComment, Command::NextSuggestion, Command::DeleteComment]);
+    assert_eq!(app.suggestion_counts(), (0, 1));
+    app.handle(Command::NextSuggestion);
+    assert_eq!(notice(&app), "The suggestions left are on files that aren't among these changes. X dismisses them.");
+
+    // No key reaches it but X, which asks first.
+    app.handle(Command::DeleteAllComments);
+    assert_eq!(notice(&app), "Press X again to dismiss 1 suggestion.");
+    assert_eq!(app.suggestions.len(), 1);
+    app.handle(Command::DeleteAllComments);
+    assert_eq!(notice(&app), "Dismissed 1 suggestion.");
+    assert_eq!(app.suggestion_counts(), (0, 0));
+}
+
+#[test]
+fn x_deletes_the_comments_before_it_dismisses_the_suggestions() {
+    let mut app = app_with_open_diff();
+    review(&mut app, vec![finding("a.rs", 2, "SECOND", "This shouts.")]);
+    app.handle(DOWN);
+    comment(&mut app, "Why?");
+
+    press(&mut app, &[Command::DeleteAllComments, Command::DeleteAllComments]);
+    assert_eq!(notice(&app), "Deleted 1 comment.");
+    assert_eq!((app.review.len(), app.suggestions.len()), (0, 1));
+    press(&mut app, &[Command::DeleteAllComments, Command::DeleteAllComments]);
+    assert_eq!((app.review.len(), app.suggestions.len()), (0, 0));
+    app.handle(Command::DeleteAllComments);
+    assert_eq!(notice(&app), "There are no comments to delete.");
+}
+
+#[test]
+fn findings_on_files_that_left_the_screen_wait_for_them() {
+    let mut app = app_with(vec![("a.rs", parse_diff(DIFF))]);
+    app.set_reviewers(vec![reviewer("Tester", "tester")]);
+    app.handle(Command::Review);
+    assert!(app.take_review_request().is_some());
+
+    // The changes leave the screen while the reviewer works, as they do
+    // when the review is sent. What it finds about them is kept, unlike
+    // what it finds about a file it wasn't given.
+    reread(&mut app, Vec::new());
+    review(&mut app, vec![finding("a.rs", 9, "  SECOND", "This shouts."), finding("other.rs", 1, "x", "Unrelated.")]);
+    assert_eq!(app.last_review, Some(Reviewed::Suggested { reviewer: "Tester", count: 1, elsewhere: 1 }));
+    assert_eq!(app.suggestion_counts(), (0, 1));
+
+    // When the file shows again, the suggestion is on the line it quotes,
+    // which the reviewer numbered wrongly.
+    reread(&mut app, vec![(change("a.rs"), parse_diff(DIFF))]);
+    assert_eq!(app.suggestion_counts(), (1, 0));
+    let [suggestion] = app.suggestions.in_file("a.rs") else { panic!("expected one suggestion") };
+    assert_eq!((suggestion.anchor, suggestion.quoted.as_str()), (Anchor { line: 2, side: Side::New }, "SECOND"));
+
+    // It is placed once: from then on it follows its line as any other.
+    reread(&mut app, vec![(change("a.rs"), parse_diff(DIFF_WITH_TWO_MORE_LINES))]);
+    assert_eq!(app.suggestions.in_file("a.rs")[0].anchor, Anchor { line: 4, side: Side::New });
+}
+
+#[test]
+fn a_suggestion_that_quotes_nothing_stays_above_the_diff() {
+    // The diff has a blank line, which a blank quote must not be taken for.
+    let diff = "@@ -1,4 +1,4 @@\n first\n-second\n+SECOND\n \n third\n";
+    let mut app = app_with(vec![("a.rs", parse_diff(diff))]);
+    review(&mut app, vec![finding("a.rs", 90, "", "Nothing calls this.")]);
+    let above = Anchor { line: 90, side: Side::New };
+    assert_eq!(app.suggestions.in_file("a.rs")[0].anchor, above);
+
+    reread(&mut app, vec![(change("a.rs"), parse_diff(diff))]);
+    assert_eq!(app.suggestions.in_file("a.rs")[0].anchor, above);
+}
+
+#[test]
+fn a_comment_being_written_keeps_the_cursor_when_a_review_ends() {
+    let mut app = app_with_open_diff();
+    press(&mut app, &[DOWN, Command::Comment]);
+    type_text(&mut app, "wh");
+    review(&mut app, vec![finding("a.rs", 3, "third", "Third what?")]);
+    assert_eq!(row_kinds(&app), "hlellls");
+    assert_eq!(selected(&app), 2);
+    type_text(&mut app, "y");
+    app.edit(Edit::Submit);
+    assert_eq!(app.review.len(), 1);
+}
+
+#[test]
+fn n_goes_down_the_diff_whatever_the_line_numbers() {
+    // The removed line is old line 2, and is below new line 3 on screen.
+    let mut app = app_with(vec![("a.rs", parse_diff(DIFF_WITH_TWO_MORE_LINES))]);
+    let removed = Anchor { line: 2, side: Side::Old };
+    let on_removed = Finding { path: "a.rs".into(), anchor: removed, quoted: "second".into(), text: "Why remove it?".into() };
+    review(&mut app, vec![on_removed, finding("a.rs", 3, "first", "First of what?"), finding("a.rs", 5, "third", "Third?")]);
+    assert_eq!(row_kinds(&app), "fhlllslslls");
+
+    // A review lands on the first one down the diff, and n goes on down.
+    assert_eq!(selected(&app), 5);
+    app.handle(Command::NextSuggestion);
+    assert_eq!(selected(&app), 7);
+    app.handle(Command::NextSuggestion);
+    assert_eq!(selected(&app), 10);
+    app.handle(Command::NextSuggestion);
+    assert_eq!(selected(&app), 5);
+
+    // From a line, it is the next one below that line: from the added
+    // line after the removed one, the last.
+    press(&mut app, &[DOWN, DOWN, DOWN]);
+    assert_eq!(selected(&app), 8);
+    app.handle(Command::NextSuggestion);
+    assert_eq!(selected(&app), 10);
+    // And from the hunk's header, the first of the hunk.
+    app.cursor = Cursor { selected: 1, offset: 0 };
+    app.handle(Command::NextSuggestion);
+    assert_eq!(selected(&app), 5);
+}
+
+#[test]
+fn a_reviewer_is_picked_when_several_are_installed() {
+    let mut app = app_with_open_diff();
+    app.set_reviewers(vec![reviewer("One", "one"), reviewer("Two", "two"), reviewer("Three", "three")]);
+    let selected = |app: &App| app.picker().map(|(reviewers, selected)| reviewers[selected].program);
+
+    // With nothing to go by, the first is offered. Nothing starts yet.
+    app.handle(Command::Review);
+    assert_eq!(selected(&app), Some("one"));
+    assert_eq!(app.reviewing, None);
+
+    // The selection stops at either end, and escape gives up.
+    app.pick(Pick::Up);
+    assert_eq!(selected(&app), Some("one"));
+    press_picks(&mut app, &[Pick::Down, Pick::Down, Pick::Down]);
+    assert_eq!(selected(&app), Some("three"));
+    app.pick(Pick::Cancel);
+    assert!(app.picker().is_none());
+    assert_eq!(app.reviewing, None);
+    assert!(app.take_review_request().is_none());
+
+    // Enter takes the selected one.
+    app.handle(Command::Review);
+    press_picks(&mut app, &[Pick::Down, Pick::Choose]);
+    assert!(app.picker().is_none());
+    assert!(matches!(app.reviewing, Some(Reviewing::Reviewer { name: "Two", .. })));
+    assert_eq!(app.take_review_request().unwrap().reviewer.program, "two");
+
+    // The one picked last is offered the next time, and a number takes
+    // another. A number that no reviewer has does nothing.
+    review(&mut app, Vec::new());
+    app.handle(Command::Review);
+    assert_eq!(selected(&app), Some("two"));
+    app.pick(Pick::Number(7));
+    assert_eq!(selected(&app), Some("two"));
+    app.pick(Pick::Number(3));
+    assert!(matches!(app.reviewing, Some(Reviewing::Reviewer { name: "Three", .. })));
+    assert_eq!(app.last_reviewer.as_deref(), Some("three"));
+}
+
+#[test]
+fn no_review_starts_when_no_reviewer_is_installed() {
+    let mut app = app_with_open_diff();
+    app.set_reviewers(Vec::new());
+    app.handle(Command::Review);
+    assert_eq!(app.reviewing, None);
+    assert!(app.picker().is_none());
+    assert!(matches!(app.notice, Some(Notice::Error(_))));
+}
+
+fn press_picks(app: &mut App, picks: &[Pick]) {
+    for pick in picks {
+        app.pick(*pick);
+    }
 }

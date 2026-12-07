@@ -1,13 +1,45 @@
 //! The rows of a screen. The main page lists the changed files, each with
 //! its diff under it when the diff is open. A file that has the screen to
 //! itself shows only its diff. Either way, comments sit under the lines
-//! they are about.
+//! they are about, and so do the comments a reviewing agent suggests.
 
 use crate::git::{DiffLine, FileChange, FileDiff, Hunk, LineKind};
 use crate::review::{Anchor, Review, Side};
 
 /// A diff with at most this many rows starts open on the main page.
 const LARGEST_OPEN_DIFF: usize = 30;
+
+/// How far a diff is indented under its file's name on the main page.
+pub const NESTED_INDENT: usize = 4;
+
+/// What a suggestion's first row starts with, to tell it from a comment.
+pub const SUGGESTION_MARK: &str = "✦ ";
+
+/// A suggestion's text is given at least this many columns, however narrow
+/// the screen.
+const NARROWEST_SUGGESTION: usize = 16;
+
+/// How many columns come before the `└` of a comment, after the row's
+/// marker: the diff's indent, two line numbers of `number_width` digits,
+/// the space after each, and the sign and its space.
+pub fn comment_gutter(indent: usize, number_width: usize) -> usize {
+    indent + 2 * number_width + 4
+}
+
+/// What is said before a comment or a suggestion that is shown above the
+/// diff, because its line isn't in it. `state` is how the line isn't, such
+/// as "no longer in the diff".
+pub fn detached_label(anchor: Anchor, state: &str) -> String {
+    let side = match anchor.side {
+        Side::Old => "old line",
+        Side::New => "line",
+    };
+    format!("{side} {}, {state}: ", anchor.line)
+}
+
+/// How a suggestion's line isn't in the diff. The reviewer may have named
+/// a line that never was.
+pub const SUGGESTION_DETACHED: &str = "not in the diff";
 
 /// A changed file as the app shows it.
 pub struct FileView {
@@ -51,6 +83,9 @@ pub struct Draft {
     /// The text of the line the comment is about.
     pub quoted: String,
     pub text: String,
+    /// The draft began as the suggestion on its line, and takes that
+    /// suggestion's place when it is saved.
+    pub suggested: bool,
 }
 
 /// One row of a screen, and the file it belongs to.
@@ -69,6 +104,7 @@ pub enum RowKind<'a> {
     Hunk { position: usize, hunk: &'a Hunk },
     Line(&'a DiffLine),
     Comment(CommentRow<'a>),
+    Suggestion(SuggestionRow<'a>),
 }
 
 /// A comment, shown under the line it is about.
@@ -82,20 +118,52 @@ pub struct CommentRow<'a> {
     pub detached: bool,
 }
 
+/// One row of a suggestion: a comment that a reviewing agent proposes,
+/// shown under the line it is about. Unlike a comment, a suggestion is
+/// there to be read, so one too long for a row takes as many as it needs.
+///
+/// A suggestion whose line isn't in the diff is shown above the diff, as
+/// such a comment is. Its first row says which line it is about, and has
+/// none of its text.
+pub struct SuggestionRow<'a> {
+    pub anchor: Anchor,
+    /// The part of the suggestion's text that is on this row.
+    pub text: &'a str,
+    /// This is the first of the suggestion's rows.
+    pub first: bool,
+    /// As for a comment: the suggestion's line isn't in the diff.
+    pub detached: bool,
+}
+
 /// The rows of the screen. With a file in `focus`, they are that file's
 /// diff. Without one they are the main page: every file's name, and under
 /// it the file's diff when it is open. A file with a comment being written
 /// on it counts as open.
+///
+/// `columns` is how wide the screen is, which decides where a suggestion's
+/// text goes on to another row. At 0, for a width that isn't known yet,
+/// each suggestion has one row.
 pub fn screen_rows<'a>(
     files: &'a [FileView],
     focus: Option<&str>,
     review: &'a Review,
+    suggestions: &'a Review,
     draft: Option<&'a Draft>,
+    columns: usize,
 ) -> Vec<ViewRow<'a>> {
+    // How many columns a suggestion's text has in a diff set in by `indent`:
+    // what the marker, the gutter, the `└ ` and the mark leave.
+    let room = |file: &FileView, indent: usize| match columns {
+        0 => usize::MAX,
+        columns => {
+            let before = 1 + comment_gutter(indent, file.number_width) + 2 + SUGGESTION_MARK.chars().count();
+            columns.saturating_sub(before).max(NARROWEST_SUGGESTION)
+        }
+    };
     let mut rows = Vec::new();
     if let Some(path) = focus {
         if let Some(file) = file_at(files, path) {
-            push_diff_rows(&mut rows, file, review, draft);
+            push_diff_rows(&mut rows, file, review, suggestions, draft, room(file, 0));
         }
         return rows;
     }
@@ -106,19 +174,23 @@ pub fn screen_rows<'a>(
         }
         rows.push(ViewRow { file, kind: RowKind::File });
         if file.is_open() || draft.is_some_and(|draft| draft.path == file.path()) {
-            push_diff_rows(&mut rows, file, review, draft);
+            push_diff_rows(&mut rows, file, review, suggestions, draft, room(file, NESTED_INDENT));
         }
     }
     rows
 }
 
-/// Adds the rows of one file's diff, with each comment under its line. The
-/// draft takes the place of the comment it edits.
+/// Adds the rows of one file's diff, with each comment under its line, and
+/// each suggestion under that. The draft takes the place of the comment it
+/// edits, or of the suggestion it began as. `room` is how many columns a
+/// suggestion's text has.
 fn push_diff_rows<'a>(
     rows: &mut Vec<ViewRow<'a>>,
     file: &'a FileView,
     review: &'a Review,
+    suggestions: &'a Review,
     draft: Option<&'a Draft>,
+    room: usize,
 ) {
     let path = file.path();
     let draft = draft.filter(|draft| draft.path == path);
@@ -135,23 +207,71 @@ fn push_diff_rows<'a>(
     // the comment quotes. The others come first, so that none is out of
     // sight.
     let quotes = quotes_in(path, review, draft);
-    let has_its_line = |(anchor, quoted): &(Anchor, &str)| {
-        let mut lines = file.diff.lines();
-        lines.any(|line| anchor_of(line) == Some(*anchor) && line.text == *quoted)
-    };
+    let has_its_line = |(anchor, quoted): &(Anchor, &str)| has_line(file, *anchor, quoted);
     let detached = quotes.iter().filter(|quote| !has_its_line(quote));
     rows.extend(detached.filter_map(|(anchor, _)| comment_row(*anchor, true)));
+
+    // Suggestions are placed as comments are. One that the draft began as
+    // is out of sight while the draft is written.
+    let drafted = draft.filter(|draft| draft.suggested).map(|draft| draft.anchor);
+    let suggested = suggestions.in_file(path).iter().filter(|suggestion| Some(suggestion.anchor) != drafted);
+    let suggested: Vec<(Anchor, &str)> =
+        suggested.map(|suggestion| (suggestion.anchor, suggestion.quoted.as_str())).collect();
+    let suggestion_rows = |anchor: Anchor, detached: bool| {
+        let parts = suggestions.get(path, anchor).map(|suggestion| wrap(&suggestion.text, room));
+        // Which line a detached one is about takes a row of its own, so
+        // that the text below has the full width.
+        let label = detached.then_some("");
+        label.into_iter().chain(parts.unwrap_or_default()).enumerate().map(move |(index, text)| {
+            let kind = RowKind::Suggestion(SuggestionRow { anchor, text, first: index == 0, detached });
+            ViewRow { file, kind }
+        })
+    };
+    for (anchor, _) in suggested.iter().filter(|quote| !has_its_line(quote)) {
+        rows.extend(suggestion_rows(*anchor, true));
+    }
 
     for (position, hunk) in file.diff.hunks.iter().enumerate() {
         rows.push(ViewRow { file, kind: RowKind::Hunk { position, hunk } });
         for line in &hunk.lines {
             rows.push(ViewRow { file, kind: RowKind::Line(line) });
-            let quote = anchor_of(line).map(|anchor| (anchor, line.text.as_str()));
-            if let Some((anchor, _)) = quote.filter(|quote| quotes.contains(quote)) {
-                rows.extend(comment_row(anchor, false));
+            let Some(quote) = anchor_of(line).map(|anchor| (anchor, line.text.as_str())) else {
+                continue;
+            };
+            if quotes.contains(&quote) {
+                rows.extend(comment_row(quote.0, false));
+            }
+            if suggested.contains(&quote) {
+                rows.extend(suggestion_rows(quote.0, false));
             }
         }
     }
+}
+
+/// Whether the diff of `file` has the line at `anchor`, with the text
+/// `quoted`. A comment or a suggestion about such a line is shown under it,
+/// and any other above the diff.
+pub fn has_line(file: &FileView, anchor: Anchor, quoted: &str) -> bool {
+    file.diff.lines().any(|line| anchor_of(line) == Some(anchor) && line.text == quoted)
+}
+
+/// Breaks `text` into rows of at most `room` characters, between words
+/// where it can. A word longer than a row is broken where the row ends.
+pub fn wrap(text: &str, room: usize) -> Vec<&str> {
+    let room = room.max(1);
+    let mut rows = Vec::new();
+    let mut rest = text.trim();
+    while rest.chars().count() > room {
+        // Where the first character that doesn't fit starts.
+        let limit = rest.char_indices().nth(room).map_or(rest.len(), |(at, _)| at);
+        let fits_whole = rest[limit..].starts_with(char::is_whitespace);
+        let last_space = rest[..limit].rfind(char::is_whitespace).filter(|_| !fits_whole);
+        let end = last_space.unwrap_or(limit);
+        rows.push(rest[..end].trim_end());
+        rest = rest[end..].trim_start();
+    }
+    rows.push(rest);
+    rows
 }
 
 /// The lines of the file at `path` that have a comment, each with the text
@@ -181,4 +301,27 @@ pub fn anchor_of(line: &DiffLine) -> Option<Anchor> {
         LineKind::Added | LineKind::Context => (line.new_line, Side::New),
     };
     number.map(|line| Anchor { line, side })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn text_is_broken_between_words() {
+        assert_eq!(wrap("one two three", 20), ["one two three"]);
+        assert_eq!(wrap("one two three", 7), ["one two", "three"]);
+        assert_eq!(wrap("one two three", 8), ["one two", "three"]);
+        assert_eq!(wrap("one two three", 5), ["one", "two", "three"]);
+        assert_eq!(wrap("  one   two  ", 3), ["one", "two"]);
+    }
+
+    #[test]
+    fn a_word_longer_than_a_row_is_broken() {
+        assert_eq!(wrap("a unbreakable", 5), ["a", "unbre", "akabl", "e"]);
+        assert_eq!(wrap("éééé", 3), ["ééé", "é"]);
+        // Even a row of no width makes progress.
+        assert_eq!(wrap("ab", 0), ["a", "b"]);
+        assert_eq!(wrap("", 5), [""]);
+    }
 }

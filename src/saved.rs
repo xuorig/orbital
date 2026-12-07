@@ -1,5 +1,6 @@
 //! The review as it is kept on disk between runs: the comments not sent
-//! yet, and the snapshot of the work tree that was last reviewed.
+//! yet, the comments a reviewing agent suggested, and the snapshot of the
+//! work tree that was last reviewed.
 
 use std::fs;
 use std::io::ErrorKind;
@@ -17,6 +18,12 @@ pub struct Saved {
     /// The tree of the work tree as it was when it was last reviewed.
     pub reviewed_tree: Option<String>,
     pub comments: Vec<SavedComment>,
+    /// The comments a reviewing agent suggested, and that were neither
+    /// accepted nor dismissed.
+    pub suggestions: Vec<SavedComment>,
+    /// The program of the agent that was last picked to review, such as
+    /// `agy`.
+    pub reviewer: Option<String>,
 }
 
 #[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -37,42 +44,59 @@ pub enum SavedSide {
 }
 
 impl Saved {
-    pub fn new(review: &Review, reviewed_tree: Option<&str>) -> Self {
-        let comments = review.iter().map(|(path, comment)| SavedComment {
-            path: path.to_string(),
-            line: comment.anchor.line,
-            side: match comment.anchor.side {
-                Side::Old => SavedSide::Old,
-                Side::New => SavedSide::New,
-            },
-            quoted: comment.quoted.clone(),
-            text: comment.text.clone(),
-        });
+    pub fn new(review: &Review, suggestions: &Review, reviewed_tree: Option<&str>, reviewer: Option<&str>) -> Self {
         Self {
             reviewed_tree: reviewed_tree.map(str::to_string),
-            comments: comments.collect(),
+            comments: saved_comments(review),
+            suggestions: saved_comments(suggestions),
+            reviewer: reviewer.map(str::to_string),
         }
     }
 
     /// The comments as a review.
     pub fn review(&self) -> Review {
-        let mut review = Review::default();
-        for saved in &self.comments {
-            let side = match saved.side {
-                SavedSide::Old => Side::Old,
-                SavedSide::New => Side::New,
-            };
-            let anchor = Anchor { line: saved.line, side };
-            let comment = Comment { anchor, quoted: saved.quoted.clone(), text: saved.text.clone() };
-            review.set(&saved.path, comment);
-        }
-        review
+        review_of(&self.comments)
+    }
+
+    /// The suggested comments, held as a review holds its comments.
+    pub fn suggestions(&self) -> Review {
+        review_of(&self.suggestions)
     }
 
     pub fn to_json(&self) -> String {
         // Nothing in a Saved can fail to serialize.
         serde_json::to_string_pretty(self).unwrap_or_default()
     }
+}
+
+/// The comments of `review` as they are kept.
+fn saved_comments(review: &Review) -> Vec<SavedComment> {
+    let comments = review.iter().map(|(path, comment)| SavedComment {
+        path: path.to_string(),
+        line: comment.anchor.line,
+        side: match comment.anchor.side {
+            Side::Old => SavedSide::Old,
+            Side::New => SavedSide::New,
+        },
+        quoted: comment.quoted.clone(),
+        text: comment.text.clone(),
+    });
+    comments.collect()
+}
+
+/// Kept comments as a review.
+fn review_of(comments: &[SavedComment]) -> Review {
+    let mut review = Review::default();
+    for saved in comments {
+        let side = match saved.side {
+            SavedSide::Old => Side::Old,
+            SavedSide::New => Side::New,
+        };
+        let anchor = Anchor { line: saved.line, side };
+        let comment = Comment { anchor, quoted: saved.quoted.clone(), text: saved.text.clone() };
+        review.set(&saved.path, comment);
+    }
+    review
 }
 
 /// The file a review is kept in, and what it holds as far as this run
@@ -138,12 +162,19 @@ mod tests {
         let anchor = Anchor { line: 9, side: Side::New };
         review.set("b.rs", Comment { anchor, quoted: "x".into(), text: "Name this.".into() });
 
-        let saved = Saved::new(&review, Some("abc"));
+        let mut suggestions = Review::default();
+        let anchor = Anchor { line: 9, side: Side::New };
+        suggestions.set("b.rs", Comment { anchor, quoted: "x".into(), text: "This can overflow.".into() });
+
+        let saved = Saved::new(&review, &suggestions, Some("abc"), Some("agy"));
         let read: Saved = serde_json::from_str(&saved.to_json()).unwrap();
         assert_eq!(read, saved);
         assert_eq!(read.reviewed_tree.as_deref(), Some("abc"));
+        assert_eq!(read.reviewer.as_deref(), Some("agy"));
         let back = read.review();
         assert_eq!(back.iter().collect::<Vec<_>>(), review.iter().collect::<Vec<_>>());
+        let back = read.suggestions();
+        assert_eq!(back.iter().collect::<Vec<_>>(), suggestions.iter().collect::<Vec<_>>());
     }
 
     #[test]
@@ -164,7 +195,7 @@ mod tests {
         store.write(&Saved::default()).unwrap();
         assert!(!path.exists());
 
-        let tree = Saved { reviewed_tree: Some("abc".into()), comments: Vec::new() };
+        let tree = Saved { reviewed_tree: Some("abc".into()), ..Saved::default() };
         store.write(&tree).unwrap();
         let (_, read) = Store::open(path.clone()).unwrap();
         assert_eq!(read, tree);

@@ -8,19 +8,26 @@ mod tests;
 
 use std::collections::HashSet;
 use std::path::PathBuf;
+use std::time::Instant;
 
-use anyhow::Result;
+use anyhow::{Context, Result, bail};
 
 use crate::agent::Agent;
 use crate::cursor::Cursor;
 use crate::git::{FileChange, FileDiff, Repo};
-use crate::keys::{Command, Edit, Motion};
-use crate::review::{Comment, Review, comment_count};
+use crate::keys::{Command, Edit, Motion, Pick};
+use crate::providers::{Activity, Reviewer};
+use crate::review::{Anchor, Comment, Review, comment_count, location};
+use crate::reviewer::{self, Outcome, Request};
 use crate::saved::{Saved, Store};
+use crate::summary;
 
-use place::{Place, PlaceKind, find_place, follow, place_at, reanchor};
-use rows::{file_at, screen_rows};
-pub use rows::{CommentRow, Draft, FileView, RowKind, ViewRow};
+use place::{Place, PlaceKind, add_suggestion, find_place, follow, place_at, place_suggestions, reanchor, suggestion_for};
+use rows::{anchor_of, file_at, screen_rows};
+pub use rows::{
+    CommentRow, Draft, FileView, NESTED_INDENT, RowKind, SUGGESTION_DETACHED, SUGGESTION_MARK, SuggestionRow,
+    ViewRow, comment_gutter, detached_label,
+};
 
 pub struct App {
     /// The directory orbital was started in.
@@ -40,6 +47,31 @@ pub struct App {
     pub draft: Option<Draft>,
     /// The comments written and not yet sent.
     pub review: Review,
+    /// The comments that a reviewing agent suggests. They are no part of
+    /// the review until they are accepted.
+    pub suggestions: Review,
+    /// The review by another agent that is under way, if one is.
+    pub reviewing: Option<Reviewing>,
+    /// How the last review by another agent ended. The screen says so
+    /// until the review is sent or another one starts.
+    pub last_review: Option<Reviewed>,
+    /// The installed agents that can review. Finding them takes a moment,
+    /// so they aren't known right from the start.
+    reviewers: Option<Vec<Reviewer>>,
+    /// The files whose changes the reviewer of the review under way was
+    /// given.
+    review_paths: HashSet<String>,
+    /// The files with suggestions that are still as the reviewer wrote
+    /// them: their files weren't among the changes when the review ended,
+    /// so there was no diff to find their lines in.
+    unplaced: HashSet<String>,
+    /// The reviewer that is selected, while one is being picked.
+    picking: Option<usize>,
+    /// The reviewer of the review that is under way.
+    reviewer: Option<Reviewer>,
+    /// The program of the reviewer that was picked last, which is the one
+    /// offered first the next time.
+    last_reviewer: Option<String>,
     pub agent: Option<Agent>,
     /// What the last command has to say. The next command clears it.
     pub notice: Option<Notice>,
@@ -53,6 +85,15 @@ pub struct App {
     confirming: Option<Confirm>,
     /// How many rows of the screen show the page, which sizes a half page.
     window_height: usize,
+    /// How many columns the screen has, which is where a suggestion's text
+    /// goes on to another row. 0 until the screen is drawn.
+    columns: usize,
+    /// What a reviewer is to be given, once a review is to start. The main
+    /// loop takes it, and runs the review on a thread of its own.
+    review_request: Option<Request>,
+    /// Where the agent leaves the summary of its work that a review asks
+    /// it for.
+    summary_path: Option<PathBuf>,
     /// The last commit when the repository was found, which is the base
     /// that keeps what the agent commits in view.
     start: Option<String>,
@@ -78,6 +119,28 @@ pub enum Base {
     Branch,
     /// The last commit.
     LastCommit,
+}
+
+/// How far a review by another agent has got, and since when.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Reviewing {
+    /// The agent was asked to sum up its work, for the reviewer to know
+    /// what the changes are for, and hasn't answered yet. `agent` is what
+    /// to call it.
+    Summary { agent: String, since: Instant },
+    /// The reviewer, which has this name, is at work. What it is doing is
+    /// known once it has said.
+    Reviewer { name: &'static str, since: Instant, doing: Option<Activity> },
+}
+
+/// How a review by another agent ended.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Reviewed {
+    /// The reviewer suggested `count` comments. It had `elsewhere` more
+    /// things to say, about files that aren't among the changes.
+    Suggested { reviewer: &'static str, count: usize, elsewhere: usize },
+    /// Why it failed.
+    Failed(String),
 }
 
 /// The bases in the order the `b` key goes through them.
@@ -126,6 +189,15 @@ impl App {
             focus: None,
             draft: None,
             review: Review::default(),
+            suggestions: Review::default(),
+            reviewing: None,
+            last_review: None,
+            review_paths: HashSet::new(),
+            unplaced: HashSet::new(),
+            reviewers: None,
+            picking: None,
+            reviewer: None,
+            last_reviewer: None,
             agent,
             notice: None,
             update: None,
@@ -133,6 +205,9 @@ impl App {
             cursor: Cursor::default(),
             confirming: None,
             window_height: 0,
+            columns: 0,
+            review_request: None,
+            summary_path: None,
             start: None,
             reviewed_tree: None,
             shown_tree: None,
@@ -146,7 +221,7 @@ impl App {
     /// to itself, and otherwise every file, with the diffs that are open.
     pub fn rows(&self) -> Vec<ViewRow<'_>> {
         let focus = self.focus.as_ref().map(|focus| focus.path.as_str());
-        screen_rows(&self.files, focus, &self.review, self.draft.as_ref())
+        screen_rows(&self.files, focus, &self.review, &self.suggestions, self.draft.as_ref(), self.columns)
     }
 
     pub fn cursor(&self) -> Cursor {
@@ -178,6 +253,9 @@ impl App {
                 self.delete_all_comments(confirming == Some(Confirm::DeleteAllComments));
             }
             Command::Send => self.send_review(),
+            Command::Review => self.request_review(),
+            Command::Accept => self.accept_suggestion(),
+            Command::NextSuggestion => self.next_suggestion(),
             Command::MarkReviewed => self.mark_reviewed(),
             Command::CycleBase => self.cycle_base(),
         }
@@ -212,10 +290,149 @@ impl App {
         }
     }
 
-    /// Runs between key presses, to keep the connection to Rex alive.
+    /// Runs between key presses, to keep the connection to Rex alive, and
+    /// to take the agent's summary once it is there.
     pub fn tick(&mut self) {
         if let Some(agent) = &mut self.agent {
             agent.poll();
+        }
+        if matches!(self.reviewing, Some(Reviewing::Summary { .. }))
+            && let Some(summary) = self.summary_path.as_deref().and_then(summary::take)
+        {
+            self.start_reviewer(Some(summary));
+        }
+    }
+
+    /// Records how wide the screen is. The cursor stays on what it was on,
+    /// though suggestions may now take more rows, or fewer.
+    pub fn set_columns(&mut self, columns: usize) {
+        if columns == self.columns {
+            return;
+        }
+        let place = self.selected_place();
+        self.columns = columns;
+        if let Some(place) = place {
+            self.select_in_place(&place);
+        }
+    }
+
+    /// How many suggestions are on files among the changes on screen, and
+    /// how many are not. The second kind have no row, so they can't be
+    /// gone to, accepted or dismissed until their files are shown again.
+    pub fn suggestion_counts(&self) -> (usize, usize) {
+        let shown = self.suggestions.iter().filter(|(path, _)| file_at(&self.files, path).is_some()).count();
+        (shown, self.suggestions.len() - shown)
+    }
+
+    /// Whether the cursor is on a suggestion.
+    pub fn on_suggestion(&self) -> bool {
+        matches!(self.selected_place(), Some(Place { kind: PlaceKind::Suggestion(_), .. }))
+    }
+
+    /// What a reviewer is to be given, when a review is to start. It is
+    /// handed over once.
+    pub fn take_review_request(&mut self) -> Option<Request> {
+        self.review_request.take()
+    }
+
+    /// Notes what the reviewer went on to do.
+    pub fn reviewer_doing(&mut self, activity: Activity) {
+        if let Some(Reviewing::Reviewer { doing, .. }) = &mut self.reviewing {
+            *doing = Some(activity);
+        }
+    }
+
+    /// Takes the installed agents that can review, once they are found.
+    pub fn set_reviewers(&mut self, reviewers: Vec<Reviewer>) {
+        self.reviewers = Some(reviewers);
+    }
+
+    /// The reviewers to pick from and the one selected, while one is being
+    /// picked. Keys then go to [`App::pick`].
+    pub fn picker(&self) -> Option<(&[Reviewer], usize)> {
+        Some((self.reviewers.as_deref()?, self.picking?))
+    }
+
+    /// Changes which reviewer is selected, or settles on one and starts the
+    /// review, or gives up picking.
+    pub fn pick(&mut self, pick: Pick) {
+        let Some((reviewers, selected)) = self.picker() else {
+            return;
+        };
+        let last = reviewers.len().saturating_sub(1);
+        match pick {
+            Pick::Up => self.picking = Some(selected.saturating_sub(1)),
+            Pick::Down => self.picking = Some((selected + 1).min(last)),
+            Pick::Cancel => self.picking = None,
+            Pick::Choose => self.begin_review(selected),
+            // The reviewers are numbered from 1.
+            Pick::Number(number) if (1..=reviewers.len()).contains(&number) => self.begin_review(number - 1),
+            Pick::Number(_) => {}
+        }
+    }
+
+    /// Takes in a review that has finished: its findings become the
+    /// suggestions, in place of any from the review before, and the cursor
+    /// goes to the first of them. A review that failed leaves the
+    /// suggestions as they were.
+    pub fn reviewed(&mut self, outcome: Result<Outcome>) {
+        self.reviewing = None;
+        let Outcome { reviewer, findings } = match outcome {
+            Ok(outcome) => outcome,
+            Err(err) => return self.last_review = Some(Reviewed::Failed(format!("{err:#}"))),
+        };
+        let place = self.selected_place();
+        self.suggestions.clear();
+        self.unplaced.clear();
+        // A comment being written that began as a suggestion goes on as a
+        // comment of its own: the suggestion is gone, and one that this
+        // review makes on the same line is another.
+        if let Some(draft) = &mut self.draft {
+            draft.suggested = false;
+        }
+        let root = self.repo.as_ref().map(|repo| repo.root().to_path_buf());
+        // Findings about files that weren't among the changes have no
+        // line to be shown under.
+        let mut elsewhere = 0;
+        for mut finding in findings {
+            // A reviewer may write a path from the root of the file system.
+            let from_root = root.as_ref().and_then(|root| std::path::Path::new(&finding.path).strip_prefix(root).ok());
+            if let Some(path) = from_root.and_then(|path| path.to_str()) {
+                finding.path = path.to_string();
+            }
+            let path = finding.path.trim_start_matches("./").to_string();
+            let suggestion = match file_at(&self.files, &path) {
+                Some(file) => suggestion_for(file, finding),
+                // The file was among the changes the reviewer was given,
+                // and has left the screen since: after S, m or b, say. The
+                // finding is kept for when the file shows again.
+                None if self.review_paths.contains(&path) => {
+                    self.unplaced.insert(path.clone());
+                    Comment { anchor: finding.anchor, quoted: finding.quoted, text: finding.text }
+                }
+                None => {
+                    elsewhere += 1;
+                    continue;
+                }
+            };
+            add_suggestion(&mut self.suggestions, &path, suggestion);
+        }
+        self.last_review = Some(Reviewed::Suggested { reviewer, count: self.suggestions.len(), elsewhere });
+
+        // The suggestions are what the review was asked for, so the first
+        // one is where the cursor goes: in the file that has the screen if
+        // it has any. A comment being written keeps the cursor.
+        let order = self.suggestions_in_order();
+        let focused = self.focus.as_ref().map(|focus| focus.path.as_str());
+        let in_focus = order.iter().find(|(path, ..)| Some(*path) == focused);
+        let first = in_focus.or(order.first()).map(|(path, anchor, _)| (path.to_string(), *anchor));
+        match first {
+            Some((path, anchor)) if self.draft.is_none() => self.show_suggestion(path, anchor),
+            _ => {
+                if let Some(place) = place {
+                    self.select_in_place(&place);
+                }
+            }
         }
     }
 
@@ -253,7 +470,8 @@ impl App {
         let Some(store) = &mut self.store else {
             return;
         };
-        let saved = Saved::new(&self.review, self.reviewed_tree.as_deref());
+        let reviewer = self.last_reviewer.as_deref();
+        let saved = Saved::new(&self.review, &self.suggestions, self.reviewed_tree.as_deref(), reviewer);
         if let Err(err) = store.write(&saved) {
             self.error(err);
         }
@@ -266,6 +484,7 @@ impl App {
             return;
         };
         self.start = repo.head().ok();
+        self.summary_path = summary::path(repo).ok();
         let opened = repo.git_path("orbital/review.json").and_then(Store::open);
         let (store, saved) = match opened {
             Ok(opened) => opened,
@@ -275,6 +494,8 @@ impl App {
         let reviewed_tree = saved.reviewed_tree.as_ref().filter(|tree| repo.has_tree(tree));
         self.reviewed_tree = reviewed_tree.cloned();
         self.review = saved.review();
+        self.suggestions = saved.suggestions();
+        self.last_reviewer = saved.reviewer;
         self.store = Some(store);
         if !self.review.is_empty() {
             let count = comment_count(self.review.len());
@@ -336,8 +557,8 @@ impl App {
 
     /// Takes a new reading of the changed files in place of the last one.
     /// What can carry over does: which diffs are open, and the comments,
-    /// the comment being written and the cursor, which move with their
-    /// lines.
+    /// the suggestions, the comment being written and the cursor, which
+    /// move with their lines.
     ///
     /// `reviewed` holds the files that haven't changed since they were last
     /// reviewed. One that has changed since decides again whether its diff
@@ -366,9 +587,15 @@ impl App {
         }
         self.files = files;
 
-        let mut moves = Vec::new();
+        let (mut moves, mut suggestion_moves) = (Vec::new(), Vec::new());
         for file in &self.files {
             moves.extend(reanchor(file, &mut self.review, self.draft.as_mut()));
+            // Suggestions that were made while the file wasn't on screen
+            // have their lines found now that it is.
+            if self.unplaced.remove(file.path()) {
+                place_suggestions(file, &mut self.suggestions);
+            }
+            suggestion_moves.extend(reanchor(file, &mut self.suggestions, None));
         }
 
         // A file that has the screen but is no longer changed has no diff
@@ -382,7 +609,7 @@ impl App {
         }
 
         if let Some(place) = place {
-            self.select_in_place(&follow(place, &self.files, &moves));
+            self.select_in_place(&follow(place, &self.files, &moves, &suggestion_moves));
         }
     }
 
@@ -493,32 +720,44 @@ impl App {
     }
 
     /// Starts a comment on the selected line, or opens the one already
-    /// there for editing.
+    /// there for editing. On a suggestion, the comment starts as what is
+    /// suggested, after any comment the line has.
     fn start_comment(&mut self) {
         let line = self.selected_place().and_then(|place| Some((place.kind.anchor()?, place)));
         let Some((anchor, Place { path, kind })) = line else {
             return self.info("Move to a line of a diff to comment on it.");
         };
         let existing = self.review.get(&path, anchor);
-        let text = existing.map(|comment| comment.text.clone()).unwrap_or_default();
+        let suggestion = match kind {
+            PlaceKind::Suggestion(_) => self.suggestions.get(&path, anchor),
+            _ => None,
+        };
+        let texts = [existing, suggestion].into_iter().flatten().map(|comment| comment.text.as_str());
+        let text = texts.collect::<Vec<_>>().join(" ");
         // A comment written from a line quotes the line as it is now.
         let quoted = match kind {
             PlaceKind::Line(_, text) => text,
-            _ => existing.map(|comment| comment.quoted.clone()).unwrap_or_default(),
+            _ => existing.or(suggestion).map(|comment| comment.quoted.clone()).unwrap_or_default(),
         };
+        let suggested = suggestion.is_some();
         let draft_row = Place { path: path.clone(), kind: PlaceKind::Comment(anchor) };
-        self.draft = Some(Draft { path, anchor, quoted, text });
+        self.draft = Some(Draft { path, anchor, quoted, text, suggested });
         self.select(&draft_row);
     }
 
     /// Stops writing the comment, and keeps what was written if `save`.
     /// The cursor stays on the comment, or returns to its line when there
-    /// is no comment to be on.
+    /// is no comment to be on. From a suggestion that was not taken after
+    /// all, it returns to the suggestion.
     fn finish_comment(&mut self, save: bool) {
-        let Some(Draft { path, anchor, quoted, text }) = self.draft.take() else {
+        let Some(Draft { path, anchor, quoted, text, suggested }) = self.draft.take() else {
             return;
         };
         if save {
+            // The comment is what became of the suggestion.
+            if suggested {
+                self.suggestions.remove(&path, anchor);
+            }
             // Saving a comment with nothing in it removes the comment.
             match text.trim() {
                 "" => self.review.remove(&path, anchor),
@@ -528,11 +767,21 @@ impl App {
                 }
             }
         }
-        self.select(&Place { path, kind: PlaceKind::Comment(anchor) });
+        let kind = match suggested && !save {
+            true => PlaceKind::Suggestion(anchor),
+            false => PlaceKind::Comment(anchor),
+        };
+        self.select(&Place { path, kind });
     }
 
-    /// Removes the comment on the selected line.
+    /// Removes the comment on the selected line. On a suggestion, it is the
+    /// suggestion that goes.
     fn delete_comment(&mut self) {
+        let place = self.selected_place();
+        if let Some(Place { path, kind: PlaceKind::Suggestion(anchor) }) = &place {
+            self.suggestions.remove(path, *anchor);
+            return self.select(&Place { path: path.clone(), kind: PlaceKind::Suggestion(*anchor) });
+        }
         let commented = self.selected_place().and_then(|place| {
             let anchor = place.kind.anchor()?;
             self.review.get(&place.path, anchor)?;
@@ -545,8 +794,230 @@ impl App {
         self.select(&place);
     }
 
+    /// Takes the suggestion on the selected line into the review, as a
+    /// comment like any other. It goes after a comment the line already has.
+    fn accept_suggestion(&mut self) {
+        let suggested = self.selected_place().and_then(|place| {
+            let suggestion = self.suggestions.get(&place.path, place.kind.anchor()?)?.clone();
+            Some((place.path, suggestion))
+        });
+        let Some((path, suggestion)) = suggested else {
+            return self.info("There is no suggestion on this line.");
+        };
+        let anchor = suggestion.anchor;
+        self.suggestions.remove(&path, anchor);
+        let comment = match self.review.get(&path, anchor) {
+            Some(comment) => Comment { text: format!("{} {}", comment.text, suggestion.text), ..comment.clone() },
+            None => suggestion,
+        };
+        self.review.set(&path, comment);
+        self.select(&Place { path, kind: PlaceKind::Comment(anchor) });
+    }
+
+    /// Moves to the next suggestion after the cursor, in the order the
+    /// screen shows them, and from the last to the first.
+    fn next_suggestion(&mut self) {
+        let order = self.suggestions_in_order();
+        let next = match self.selected_place() {
+            // From a suggestion, the one after it.
+            Some(Place { path, kind: PlaceKind::Suggestion(anchor) }) => {
+                let at = order.iter().position(|(other, at, _)| *other == path && *at == anchor);
+                at.map(|at| at + 1).filter(|next| *next < order.len())
+            }
+            // From anything else, the first one at or below it. A suggestion
+            // is under its line, and one whose line isn't in the diff is
+            // above every line.
+            Some(Place { path, kind }) => {
+                // How far down its file's diff the cursor is, counted in
+                // lines. Nothing on the file's name and above the diff,
+                // where all of the file's suggestions are below.
+                let file = file_at(&self.files, &path);
+                let here = file.and_then(|file| match &kind {
+                    PlaceKind::Hunk(position) => {
+                        Some(file.diff.hunks.iter().take(*position).map(|hunk| hunk.lines.len()).sum())
+                    }
+                    kind => {
+                        let anchor = kind.anchor()?;
+                        file.diff.lines().position(|line| anchor_of(line) == Some(anchor))
+                    }
+                });
+                order.iter().position(|(other, _, line)| {
+                    let below = match (here, line) {
+                        (None, _) => true,
+                        (Some(here), Some(line)) => *line >= here,
+                        (Some(_), None) => false,
+                    };
+                    *other > path.as_str() || (*other == path && below)
+                })
+            }
+            None => None,
+        };
+        let Some((path, anchor)) = order.get(next.unwrap_or(0)).map(|(path, anchor, _)| (path.to_string(), *anchor))
+        else {
+            return self.info(match self.suggestions.is_empty() {
+                true => "There are no suggestions. Press R to have the changes reviewed.",
+                false => "The suggestions left are on files that aren't among these changes. X dismisses them.",
+            });
+        };
+        self.show_suggestion(path, anchor);
+    }
+
+    /// The suggestions in the order the screen shows them: file by file,
+    /// and in a file those whose lines aren't in the diff first, and then
+    /// the others as their lines come in the diff. That isn't the order of
+    /// their line numbers, since removed lines are numbered in the old file.
+    ///
+    /// Each has its file, its line, and how many lines down the file's diff
+    /// that line is, or nothing when it isn't in the diff. A suggestion on
+    /// a file that isn't among the changes has no row to go to, and is left
+    /// out.
+    fn suggestions_in_order(&self) -> Vec<(&str, Anchor, Option<usize>)> {
+        let mut order = Vec::new();
+        for file in &self.files {
+            let line_of = |suggestion: &Comment| {
+                let mut lines = file.diff.lines();
+                lines.position(|line| anchor_of(line) == Some(suggestion.anchor) && line.text == suggestion.quoted)
+            };
+            let suggestions = self.suggestions.in_file(file.path()).iter();
+            let mut placed: Vec<(Option<usize>, Anchor)> =
+                suggestions.map(|suggestion| (line_of(suggestion), suggestion.anchor)).collect();
+            // Nothing sorts before something, as the screen has it.
+            placed.sort();
+            order.extend(placed.into_iter().map(|(line, anchor)| (file.path(), anchor, line)));
+        }
+        order
+    }
+
+    /// Moves to the suggestion on the line `anchor` of the file at `path`.
+    /// A diff that is closed is opened to show it, and a file that has the
+    /// screen gives it to the suggestion's file.
+    fn show_suggestion(&mut self, path: String, anchor: Anchor) {
+        match &mut self.focus {
+            Some(focus) if focus.path != path => {
+                focus.path = path.clone();
+                self.cursor = Cursor::default();
+            }
+            Some(_) => {}
+            None => {
+                if let Some(file) = self.files.iter_mut().find(|file| file.path() == path) {
+                    file.fold = Some(true);
+                }
+            }
+        }
+        self.select(&Place { path, kind: PlaceKind::Suggestion(anchor) });
+
+        // Scroll far enough to show all of the suggestion's rows, when the
+        // window has room for them, and not only the first.
+        let rows = self.rows();
+        let len = rows.len();
+        let its_rows = rows.iter().skip(self.cursor.selected);
+        let its_rows = its_rows.take_while(|row| matches!(&row.kind, RowKind::Suggestion(row) if row.anchor == anchor));
+        let last = self.cursor.selected + its_rows.count().saturating_sub(1);
+        if self.window_height > 0 {
+            self.cursor.fit(self.window_height, len);
+            let shows_last = (last + 1).saturating_sub(self.window_height);
+            self.cursor.offset = self.cursor.offset.max(shows_last).min(self.cursor.selected);
+        }
+    }
+
+    /// Starts a review of the changes by another agent, which is picked
+    /// first when more than one is installed. Asked again while the
+    /// agent's summary is awaited, the review starts without it.
+    fn request_review(&mut self) {
+        match self.reviewing {
+            Some(Reviewing::Reviewer { .. }) => return self.info("A review is already under way."),
+            Some(Reviewing::Summary { .. }) => return self.start_reviewer(None),
+            None => {}
+        }
+        if self.files.is_empty() {
+            return self.info("There are no changes to review.");
+        }
+        let Some(reviewers) = &self.reviewers else {
+            return self.info("Still finding out which agents are installed. Press R again in a moment.");
+        };
+        match reviewers.len() {
+            0 => self.error("None of the agents Orbital can review with is installed. Run orbital agents to list them."),
+            1 => self.begin_review(0),
+            _ => self.picking = Some(self.offered_reviewer(reviewers)),
+        }
+    }
+
+    /// The reviewer that the picker starts on: the one picked last time.
+    /// Failing that, the first that isn't the agent that made the changes,
+    /// since another agent has other blind spots.
+    fn offered_reviewer(&self, reviewers: &[Reviewer]) -> usize {
+        let last = self.last_reviewer.as_deref();
+        let author = self.agent.as_ref().and_then(|agent| agent.program());
+        let picked_last = reviewers.iter().position(|reviewer| Some(reviewer.program) == last);
+        let another = || reviewers.iter().position(|reviewer| Some(reviewer.program) != author);
+        picked_last.or_else(another).unwrap_or(0)
+    }
+
+    /// Starts a review by the reviewer at `index` of those installed. First
+    /// the agent that made the changes is asked to sum up its work, for the
+    /// reviewer to know what the changes are for.
+    fn begin_review(&mut self, index: usize) {
+        self.picking = None;
+        let Some(reviewer) = self.reviewers.as_ref().and_then(|reviewers| reviewers.get(index)) else {
+            return;
+        };
+        self.last_reviewer = Some(reviewer.program.to_string());
+        self.reviewer = Some(reviewer.clone());
+        self.last_review = None;
+        match self.ask_for_summary() {
+            Ok(agent) => self.reviewing = Some(Reviewing::Summary { agent, since: Instant::now() }),
+            Err(err) => {
+                self.start_reviewer(None);
+                self.info(format!("Reviewing without a summary of the work: {err:#}."));
+            }
+        }
+    }
+
+    /// Asks the agent to sum up its work, and to leave the summary where
+    /// [`App::tick`] looks for it. Returns what to call the agent.
+    fn ask_for_summary(&mut self) -> Result<String> {
+        let (Some(agent), Some(path)) = (&mut self.agent, &self.summary_path) else {
+            bail!("there is no agent pane to ask");
+        };
+        let program = std::env::current_exe().context("orbital could not tell where it is installed")?;
+        // A summary left from an earlier request isn't the answer to this one.
+        summary::forget(path);
+        agent.send(&summary::request(&program))?;
+        Ok(agent.program().unwrap_or("the agent").to_string())
+    }
+
+    /// Readies what the reviewer is given, for the main loop to take: the
+    /// changes on screen, the agent's `summary` of its work if there is
+    /// one, and the comments written so far.
+    fn start_reviewer(&mut self, summary: Option<String>) {
+        if self.files.is_empty() {
+            self.reviewing = None;
+            return self.info("There are no changes to review any more.");
+        }
+        let Some(reviewer) = self.reviewer.clone() else {
+            self.reviewing = None;
+            return self.error("No reviewer was picked. Press R to pick one.");
+        };
+        let name = reviewer.name;
+        let root = self.repo.as_ref().map_or(self.dir.as_path(), |repo| repo.root());
+        let files = self.files.iter().map(|file| (&file.change, &file.diff));
+        let comments = self.review.iter();
+        let comments = comments.map(|(path, comment)| format!("{}: {}", location(path, comment.anchor), comment.text));
+        self.review_paths = self.files.iter().map(|file| file.path().to_string()).collect();
+        self.review_request = Some(Request {
+            reviewer,
+            root: root.to_path_buf(),
+            changes: reviewer::changes(files),
+            summary,
+            comments: comments.collect(),
+        });
+        self.reviewing = Some(Reviewing::Reviewer { name, since: Instant::now(), doing: None });
+        self.last_review = None;
+    }
+
     /// Sends the review to the agent as a message. The comments are done
-    /// with once they have been sent.
+    /// with once they have been sent, and so are the suggestions that were
+    /// not taken up.
     fn send_review(&mut self) {
         let count = self.review.len();
         if count == 0 {
@@ -561,6 +1032,8 @@ impl App {
         }
         let agent = agent.program().unwrap_or("the agent").to_string();
         self.review.clear();
+        self.suggestions.clear();
+        self.last_review = None;
         if let Some(place) = place {
             self.select_in_place(&place);
         }
@@ -645,9 +1118,26 @@ impl App {
     }
 
     /// Deletes every comment, once `confirmed`, and asks first otherwise.
+    /// With no comments, it is the suggestions that go, which is the only
+    /// way to be rid of those on files that aren't on screen.
     fn delete_all_comments(&mut self, confirmed: bool) {
         if self.review.is_empty() {
-            return self.info("There are no comments to delete.");
+            let count = match self.suggestions.len() {
+                0 => return self.info("There are no comments to delete."),
+                1 => "1 suggestion".to_string(),
+                count => format!("{count} suggestions"),
+            };
+            if !confirmed {
+                self.confirming = Some(Confirm::DeleteAllComments);
+                return self.info(format!("Press X again to dismiss {count}."));
+            }
+            let place = self.selected_place();
+            self.suggestions.clear();
+            self.unplaced.clear();
+            if let Some(place) = place {
+                self.select_in_place(&place);
+            }
+            return self.info(format!("Dismissed {count}."));
         }
         let count = comment_count(self.review.len());
         if !confirmed {

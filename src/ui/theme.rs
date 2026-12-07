@@ -13,6 +13,9 @@ pub const ADDED: Style = Style::new().fg(Color::Green);
 pub const REMOVED: Style = Style::new().fg(Color::Red);
 pub const HUNK: Style = Style::new().fg(Color::Cyan);
 pub const COMMENT: Style = Style::new().fg(Color::Yellow);
+pub const SUGGESTION: Style = Style::new().fg(Color::Magenta);
+/// A bar across the pane, for while a review is awaited.
+pub const WAITING: Style = Style::new().fg(Color::Black).bg(Color::Magenta);
 pub const RULE: Style = Style::new().fg(Color::DarkGray);
 
 /// The letter and color that stand for a file's status.

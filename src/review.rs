@@ -120,8 +120,15 @@ impl Review {
 /// hasn't moved, and nothing when no line has that text any more.
 ///
 /// Text that several lines share, such as a closing brace, can match the
-/// wrong one of them.
+/// wrong one of them. A blank line is found only while `anchor` is still
+/// one of `lines`.
 pub fn relocate(anchor: Anchor, quoted: &str, lines: &[(Anchor, &str)]) -> Option<Anchor> {
+    // Blank lines are told apart only by where they are. So a blank quote
+    // finds a line only while the line it was on is still among them, and
+    // one that never was on any of them stays where it is.
+    if quoted.trim().is_empty() && !lines.iter().any(|(other, _)| *other == anchor) {
+        return None;
+    }
     lines
         .iter()
         .filter(|(other, text)| other.side == anchor.side && *text == quoted)
@@ -175,6 +182,18 @@ pub fn comment_count(count: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_blank_quote_finds_a_line_only_while_its_own_is_there() {
+        let new = |line| Anchor { line, side: Side::New };
+        let lines = [(new(4), "fn a() {}"), (new(5), ""), (new(6), "fn b() {}"), (new(7), "")];
+        // A blank line that moved is found from the line it was on.
+        assert_eq!(relocate(new(6), "", &lines), Some(new(5)));
+        // A line that isn't among them was never one of the blank ones.
+        assert_eq!(relocate(new(40), "", &lines), None);
+        assert_eq!(relocate(new(40), "  ", &lines), None);
+        assert_eq!(relocate_all(&[(new(40), "")], &lines), [new(40)]);
+    }
 
     fn comment(line: u32, side: Side, quoted: &str, text: &str) -> Comment {
         Comment {

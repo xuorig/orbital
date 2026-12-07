@@ -1,5 +1,5 @@
 //! The rows of a screen: a file's name, a hunk's header, a line of a diff,
-//! or a comment.
+//! a comment, or a comment that a reviewing agent suggests.
 
 use ratatui::Frame;
 use ratatui::layout::Rect;
@@ -8,10 +8,13 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::Paragraph;
 
 use super::theme;
-use crate::app::{CommentRow, FileView, RowKind, ViewRow};
+use crate::app::{
+    CommentRow, FileView, RowKind, SUGGESTION_DETACHED, SUGGESTION_MARK, SuggestionRow, ViewRow, comment_gutter,
+    detached_label,
+};
 use crate::cursor::Cursor;
 use crate::git::{DiffLine, Hunk, LineKind, Unshown};
-use crate::review::{Review, Side, comment_count};
+use crate::review::{Review, comment_count};
 
 /// Draws the rows that the window shows. `indent` is how far a diff's rows
 /// are set in from the left.
@@ -22,6 +25,7 @@ pub fn render(
     cursor: Cursor,
     indent: usize,
     review: &Review,
+    suggestions: &Review,
 ) {
     let shown = rows.iter().enumerate().skip(cursor.offset).take(area.height as usize);
     let lines = shown.map(|(index, row)| {
@@ -31,12 +35,13 @@ pub fn render(
         let line = match &row.kind {
             RowKind::Gap => Line::default(),
             RowKind::File => {
-                let comments = review.in_file(row.file.path()).len();
-                file_line(marker, row.file, comments)
+                let path = row.file.path();
+                file_line(marker, row.file, review.in_file(path).len(), suggestions.in_file(path).len())
             }
             RowKind::Hunk { hunk, .. } => hunk_line(marker, indent, hunk),
             RowKind::Line(line) => diff_line(marker, indent, line, width),
             RowKind::Comment(comment) => comment_line(marker, indent, comment, width, area.width),
+            RowKind::Suggestion(suggestion) => suggestion_line(marker, indent, suggestion, width),
         };
         if selected { line.bold() } else { line }
     });
@@ -44,8 +49,8 @@ pub fn render(
 }
 
 /// A file's row: whether its diff is open, its status and name, how much
-/// changed, and how many comments it has.
-fn file_line<'a>(marker: Span<'a>, file: &'a FileView, comments: usize) -> Line<'a> {
+/// changed, and how many comments it has, written and suggested.
+fn file_line<'a>(marker: Span<'a>, file: &'a FileView, comments: usize, suggestions: usize) -> Line<'a> {
     let change = &file.change;
     // Dim the directories so the file names line up as the thing to read.
     let name_start = change.path.rfind('/').map_or(0, |slash| slash + 1);
@@ -80,6 +85,9 @@ fn file_line<'a>(marker: Span<'a>, file: &'a FileView, comments: usize) -> Line<
     }
     if comments > 0 {
         spans.push(Span::styled(format!("  {}", comment_count(comments)), theme::COMMENT));
+    }
+    if suggestions > 0 {
+        spans.push(Span::styled(format!("  {suggestions} suggested"), theme::SUGGESTION));
     }
     Line::from(spans)
 }
@@ -131,15 +139,9 @@ fn comment_line<'a>(
     width: usize,
     columns: u16,
 ) -> Line<'a> {
-    // Two line numbers, the spaces after each, and the sign and its space.
-    let gutter = indent + 2 * width + 4;
-    let mut lead = format!("{}└ ", " ".repeat(gutter));
+    let mut lead = format!("{}└ ", " ".repeat(comment_gutter(indent, width)));
     if comment.detached {
-        let side = match comment.anchor.side {
-            Side::Old => "old line",
-            Side::New => "line",
-        };
-        lead += &format!("{side} {}, no longer in the diff: ", comment.anchor.line);
+        lead += &detached_label(comment.anchor, "no longer in the diff");
     }
 
     let text = if comment.editing {
@@ -156,6 +158,25 @@ fn comment_line<'a>(
         Span::styled(lead, theme::DIM),
         Span::styled(text, theme::COMMENT),
     ])
+}
+
+/// One row of a suggestion, which starts where a comment's text starts.
+/// Its first row has the `└` and the suggestion's mark, and the rows after
+/// it are set in to line up with the text of the first. The first row of
+/// one whose line isn't in the diff says which line that is.
+fn suggestion_line<'a>(marker: Span<'a>, indent: usize, suggestion: &SuggestionRow<'a>, width: usize) -> Line<'a> {
+    let gutter = " ".repeat(comment_gutter(indent, width));
+    let mark_width = SUGGESTION_MARK.chars().count();
+    let (lead, mark) = match suggestion.first {
+        true => (format!("{gutter}└ "), SUGGESTION_MARK),
+        false => (format!("{gutter}{}", " ".repeat(2 + mark_width)), ""),
+    };
+    let mut spans = vec![marker, Span::styled(lead, theme::DIM), Span::styled(mark, theme::SUGGESTION)];
+    if suggestion.first && suggestion.detached {
+        spans.push(Span::styled(detached_label(suggestion.anchor, SUGGESTION_DETACHED), theme::DIM));
+    }
+    spans.push(Span::styled(printable(suggestion.text), theme::SUGGESTION));
+    Line::from(spans)
 }
 
 /// The text, or its last `room` characters when it is longer than that.

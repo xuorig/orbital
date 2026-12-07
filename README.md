@@ -80,8 +80,11 @@ changes can be reviewed without leaving the page. A larger diff starts closed;
 | `enter` | Give the file the whole screen |
 | `c` | Comment on the line, or edit its comment |
 | `x` | Delete the line's comment |
-| `X` | Delete every comment (press twice) |
+| `X` | Delete every comment, or with none, dismiss every suggestion (press twice) |
 | `S` | Send the review |
+| `R` | Have another agent review the changes |
+| `n` | Go to the next comment the reviewer suggests |
+| `a` | Accept the suggestion on the line, as a comment |
 | `m` | Mark the changes as reviewed, without sending anything |
 | `b` | Compare with the next base |
 | `r` | Read the changes again |
@@ -97,6 +100,47 @@ While you write a comment, `enter` saves it and `esc` cancels.
 
 `S` pastes your comments into the agent's prompt and submits them. Each comment
 goes with its file, its line number and the line it is about.
+
+### A review by another agent
+
+`R` has a second agent review the changes on screen, and suggest comments. It is
+there to find what is wrong with the change, and it starts with none of the first
+agent's reasons for thinking the change is right.
+
+1. Orbital pastes a request into your agent's prompt, to sum up what it was asked
+   to do. The agent answers by running `orbital summary`, with the summary on
+   standard input. `R` again starts the review without waiting for it.
+2. The reviewer is given the summary, the changes and your comments so far. It
+   can read the repository, and can't change files or run commands. A review
+   takes a few minutes.
+3. What it finds is shown under the lines it is about, as suggestions. The cursor
+   goes to the first, and `n` goes from one to the next. On a suggestion, `a`
+   accepts it as a comment of yours, `c` accepts it and lets you edit it, and `x`
+   dismisses it.
+
+A line under the header says where the review stands. While the review is awaited
+it is a bar across the pane, and the rules above and below the page take its
+colour: it says what is waited for and for how long, which agent is reviewing, and
+what that agent is doing, such as the file it is reading. Afterwards it says how
+many comments the agent suggested and how many are left to deal with.
+
+Only comments are sent. `S` sends the suggestions you accepted with the comments
+you wrote, and drops the rest. A new review replaces the suggestions of the last.
+
+Orbital can review with [Antigravity](https://antigravity.google)'s `agy` and with
+Claude Code's `claude`. When more than one is installed, `R` asks which: `j` and `k`
+move, `enter` or a reviewer's number picks, and `esc` cancels. It starts on the one
+you picked last, and the first time on one that isn't the agent that made the
+changes, since another agent has other blind spots. `orbital agents` lists the
+agents Orbital knows, where each is installed, and which can review.
+
+The reviewer is shown about 100 kB of changes at most. Past that, lock files are the
+first to be left out, and the files left out are named for the reviewer to read
+itself. A reviewer that is still at it after 15 minutes is stopped.
+
+What the reviewer finds about a file that has left the screen in the meantime, as
+after `S`, `m` or `b`, is kept and shown when the file is among the changes again.
+The line under the header counts those apart, and `X` dismisses them.
 
 ### What the changes are compared with
 
@@ -140,7 +184,7 @@ The files and their diffs update on their own as files change. A comment moves
 with the line it is about; if that line is rewritten, the comment is shown above
 the diff instead.
 
-Comments you haven't sent, and the last review, are saved in
+Comments you haven't sent, suggestions, and the last review, are saved in
 `.git/orbital/review.json` and come back the next time Orbital opens in the
 repository. Two Orbital panes on one checkout overwrite each other's saved comments,
 so keep one per checkout. `X` deletes the ones you no longer want, including
@@ -172,6 +216,12 @@ The code is a Cargo workspace:
   change, and `src/keys.rs` turns key presses into commands.
 - `src/agent.rs` is the connection to the agent's pane.
 - `src/watch.rs` notices when files change on disk.
+- `src/providers.rs` lists the agents Orbital knows, and finds the ones that are
+  installed. To add an agent, add it to `PROVIDERS`. For Orbital to review with it,
+  give it a recipe in a module under `src/providers`, as `antigravity.rs` does: the
+  command that runs it once, and how to read its answer.
+- `src/reviewer.rs` words what a reviewer is asked and reads its findings, and
+  `src/summary.rs` is how the agent's summary of its work gets to Orbital.
 - `src/update.rs` finds newer releases and installs them.
 - `crates/rex` is a small blocking client for the Rex server's control API.
 

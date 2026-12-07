@@ -5,7 +5,7 @@ use ratatui::style::Stylize;
 use ratatui::text::{Line, Span};
 
 use super::{Hints, display_path, theme};
-use crate::app::{App, FileView};
+use crate::app::{App, FileView, NESTED_INDENT};
 use crate::git::Unshown;
 
 /// The parts of a screen that depend on which screen it is.
@@ -24,6 +24,7 @@ const MAIN_HINTS: Hints = &[
     ("tab", "fold"),
     ("enter", "open"),
     ("c", "comment"),
+    ("R", "review"),
     ("S", "send"),
     ("m", "reviewed"),
     ("b", "base"),
@@ -35,15 +36,26 @@ const FILE_HINTS: Hints = &[
     ("[/]", "file"),
     ("c", "comment"),
     ("x", "delete comment"),
+    ("R", "review"),
     ("S", "send"),
     ("q", "back"),
 ];
 
+/// The hints while a reviewer is being picked, on either screen.
+const PICKING_HINTS: Hints = &[("j/k", "move"), ("enter", "review"), ("1-9", "pick"), ("esc", "cancel")];
+
+/// The hints while the cursor is on a suggestion, on either screen.
+const SUGGESTION_HINTS: Hints = &[
+    ("a", "accept"),
+    ("c", "accept and edit"),
+    ("x", "dismiss"),
+    ("n", "next"),
+    ("j/k", "move"),
+    ("S", "send"),
+];
+
 /// The hints while a comment is being written, on either screen.
 const EDITING_HINTS: Hints = &[("enter", "save"), ("esc", "cancel")];
-
-/// How far a diff is indented under its file's name on the main page.
-const NESTED_INDENT: usize = 4;
 
 /// The screen the app is on: a file's own, or the main page.
 pub fn of(app: &App) -> Screen<'_> {
@@ -69,7 +81,15 @@ pub fn of(app: &App) -> Screen<'_> {
             indent: NESTED_INDENT,
         },
     };
-    if app.is_editing() { Screen { hints: EDITING_HINTS, ..screen } } else { screen }
+    if app.is_editing() {
+        Screen { hints: EDITING_HINTS, ..screen }
+    } else if app.picker().is_some() {
+        Screen { hints: PICKING_HINTS, ..screen }
+    } else if app.on_suggestion() {
+        Screen { hints: SUGGESTION_HINTS, ..screen }
+    } else {
+        screen
+    }
 }
 
 fn file_title(file: &FileView) -> Line<'_> {

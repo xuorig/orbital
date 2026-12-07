@@ -10,16 +10,22 @@
 //!   the commands that change it.
 //!
 //! `agent` is the connection to the agent's pane in Rex, `watch` notices
-//! when files change on disk, `saved` keeps the review between runs, and
-//! `update` finds and installs newer releases.
+//! when files change on disk, `saved` keeps the review between runs,
+//! `update` finds and installs newer releases, and `providers` lists the
+//! agents Orbital knows and finds the installed ones. `reviewer` has one of
+//! them review the changes, and `summary` is how the agent that made the
+//! changes tells the reviewer what they are for.
 
 mod agent;
 mod app;
 mod cursor;
 mod git;
 mod keys;
+mod providers;
 mod review;
+mod reviewer;
 mod saved;
+mod summary;
 mod ui;
 mod update;
 mod watch;
@@ -44,6 +50,10 @@ use watch::Watch;
 /// from the Rex connection again. Reading is what answers the server's pings.
 const TICK: Duration = Duration::from_secs(1);
 
+/// How long it waits instead while a review is awaited, which is how often
+/// the mark that shows the waiting moves on.
+const WAITING_TICK: Duration = Duration::from_millis(120);
+
 #[derive(Parser)]
 #[command(version, about = "A review pane that sits beside your AI agent in Rex")]
 struct Cli {
@@ -63,6 +73,11 @@ struct Cli {
 enum CliCommand {
     /// Install the latest release over this one.
     Update,
+    /// List the agents Orbital knows, and where each one is installed.
+    Agents,
+    /// Give Orbital the summary of the work, on standard input, that it
+    /// asked the agent for. A reviewer is told it.
+    Summary,
 }
 
 /// Something the main loop reacts to. Each kind comes from a thread of its
@@ -75,17 +90,48 @@ enum Message {
     FilesChanged,
     /// There is a release newer than this build.
     UpdateAvailable(String),
+    /// The reviewer went on to do this.
+    ReviewerDoing(providers::Activity),
+    /// The installed agents that can review were found.
+    Reviewers(Vec<providers::Reviewer>),
+    /// A review by another agent finished, or failed.
+    Reviewed(Result<reviewer::Outcome>),
 }
 
 fn main() -> Result<()> {
     let cli = Cli::parse();
-    if let Some(CliCommand::Update) = cli.command {
-        return update::install();
+    match cli.command {
+        Some(CliCommand::Update) => return update::install(),
+        Some(CliCommand::Agents) => {
+            print_agents();
+            return Ok(());
+        }
+        Some(CliCommand::Summary) => return summary::give(&std::env::current_dir()?),
+        None => {}
     }
     let agent = cli.agent_block.map(Agent::connect);
     let mut app = App::new(std::env::current_dir()?, agent);
 
     ratatui::run(|terminal| run(terminal, &mut app, !cli.no_update_check))
+}
+
+/// Prints each agent Orbital knows on a line: its name, its program, where
+/// the program is installed, and whether Orbital can review with it.
+fn print_agents() {
+    let detected = providers::detect();
+    let width = |text: fn(&providers::Provider) -> &str| {
+        detected.iter().map(|detected| text(detected.provider).len()).max().unwrap_or(0)
+    };
+    let (name_width, program_width) = (width(|provider| provider.name), width(|provider| provider.program));
+    for detected in &detected {
+        let provider = detected.provider;
+        let place = match &detected.path {
+            Some(path) => path.display().to_string(),
+            None => "not installed".to_string(),
+        };
+        let reviews = if provider.review.is_some() { "  (can review)" } else { "" };
+        println!("{:name_width$}  {:program_width$}  {place}{reviews}", provider.name, provider.program);
+    }
 }
 
 fn run(terminal: &mut DefaultTerminal, app: &mut App, check_for_update: bool) -> Result<()> {
@@ -94,6 +140,7 @@ fn run(terminal: &mut DefaultTerminal, app: &mut App, check_for_update: bool) ->
     if check_for_update {
         look_for_update(sender.clone());
     }
+    find_reviewers(sender.clone());
 
     // The watch on the work tree, or why it couldn't start, once tried.
     let mut watch: Option<Result<Watch>> = None;
@@ -117,7 +164,8 @@ fn run(terminal: &mut DefaultTerminal, app: &mut App, check_for_update: bool) ->
         // Wait for the next message, for at most one tick, and take with
         // it the ones that have queued up behind it. However many times the
         // files changed, they are read once.
-        let next = messages.recv_timeout(TICK).ok();
+        let tick = if app.reviewing.is_some() { WAITING_TICK } else { TICK };
+        let next = messages.recv_timeout(tick).ok();
         let mut files_changed = false;
         for message in next.into_iter().chain(messages.try_iter()) {
             match message {
@@ -127,18 +175,29 @@ fn run(terminal: &mut DefaultTerminal, app: &mut App, check_for_update: bool) ->
                         if let Some(edit) = keys::edit(key) {
                             app.edit(edit);
                         }
+                    } else if app.picker().is_some() {
+                        // While a reviewer is picked, keys are for that.
+                        if let Some(pick) = keys::pick(key) {
+                            app.pick(pick);
+                        }
                     } else if let Some(command) = keymap.command(key) {
                         app.handle(command);
                     }
                 }
                 Message::FilesChanged => files_changed = true,
                 Message::UpdateAvailable(version) => app.update = Some(version),
+                Message::Reviewers(reviewers) => app.set_reviewers(reviewers),
+                Message::ReviewerDoing(activity) => app.reviewer_doing(activity),
+                Message::Reviewed(outcome) => app.reviewed(outcome),
                 // Drawing again is all that a new size calls for.
                 Message::Resized => {}
             }
         }
         if files_changed {
             app.reload();
+        }
+        if let Some(request) = app.take_review_request() {
+            start_review(request, sender.clone());
         }
         app.persist();
     }
@@ -160,6 +219,24 @@ fn read_keys(sender: Sender<Message>) {
                 return;
             }
         }
+    });
+}
+
+/// Sends the installed agents that can review, from a thread, since finding
+/// them starts a shell.
+fn find_reviewers(sender: Sender<Message>) {
+    thread::spawn(move || {
+        let _ = sender.send(Message::Reviewers(providers::reviewers()));
+    });
+}
+
+/// Has another agent review the changes, on a thread that can take as long
+/// as the agent does, and sends what the agent does and what comes of it.
+fn start_review(request: reviewer::Request, sender: Sender<Message>) {
+    thread::spawn(move || {
+        let doing = sender.clone();
+        let doing = move |activity| drop(doing.send(Message::ReviewerDoing(activity)));
+        let _ = sender.send(Message::Reviewed(reviewer::review(&request, doing)));
     });
 }
 
