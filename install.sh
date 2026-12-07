@@ -67,6 +67,7 @@ main() {
   # Move the program into place rather than copy over it, so that an orbital
   # that is running keeps the file it started from.
   mkdir -p "$bin_dir"
+  bin_dir=$(cd "$bin_dir" && pwd)
   cp "$tmp/orbital" "$bin_dir/.orbital.new"
   chmod 755 "$bin_dir/.orbital.new"
   mv -f "$bin_dir/.orbital.new" "$bin_dir/orbital"
@@ -77,8 +78,13 @@ main() {
   if [ -L "$lua" ]; then
     echo "Left $lua as it is: it is a link to $(readlink "$lua")"
   else
+    # The action is told where the program is, rather than left to find it
+    # on the PATH: Rex starts it from a login shell, whose PATH can lack a
+    # directory that an interactive shell's has.
     mkdir -p "$config_dir"
-    cp "$tmp/orbital.lua" "$lua"
+    program=$(printf '%s' "$bin_dir/orbital" | sed 's/[&|\\]/\\&/g')
+    sed "s|^local program = .*|local program = [[$program]]|" "$tmp/orbital.lua" >"$lua.new"
+    mv -f "$lua.new" "$lua"
     echo "Installed the Rex action as $lua"
   fi
 
@@ -86,7 +92,8 @@ main() {
     *":$bin_dir:"*) ;;
     *)
       echo
-      echo "$bin_dir isn't on your PATH. Add it, so that Rex can find orbital."
+      echo "$bin_dir isn't on your PATH. Rex finds orbital without it."
+      echo "Add it to run orbital update yourself."
       ;;
   esac
 

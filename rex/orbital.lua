@@ -9,6 +9,12 @@
 
 local terminal = "com.superlogical.terminal"
 
+-- The program to run. install.sh rewrites this line to say where it put
+-- orbital. Rex starts the pane from a login shell, which doesn't read the
+-- files an interactive one does, such as ~/.zshrc. A directory that is only
+-- put on the PATH there isn't searched.
+local program = "orbital"
+
 rex.action{
   name = "orbital",
   title = "Open Orbital Beside Pane",
@@ -29,7 +35,7 @@ rex.action{
     local focus = args.focus
     if focus == nil then focus = true end
 
-    local command = { args.bin or "orbital", "--agent-block", agent }
+    local command = { args.bin or program, "--agent-block", agent }
     if args.update_check == false then
       table.insert(command, "--no-update-check")
     end
