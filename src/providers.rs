@@ -5,6 +5,7 @@
 
 mod antigravity;
 mod claude;
+mod codex;
 
 use std::env;
 use std::ffi::{OsStr, OsString};
@@ -38,6 +39,8 @@ pub enum Activity {
     Reading(String),
     /// Searching the files for this.
     Searching(String),
+    /// Running this command, which is written on one line.
+    Running(String),
     /// Working out what to do next.
     Thinking,
     /// Writing its answer.
@@ -48,11 +51,19 @@ pub enum Activity {
 /// and read its answer.
 #[derive(Clone, Copy)]
 pub struct Recipe {
-    /// The command that runs `program` on `prompt` and then exits, without
+    /// The command that runs the agent on `prompt` and then exits, without
     /// a terminal to ask anything on. The agent must not be able to change
     /// files. `schema` is the JSON Schema that its answer is to fit. The
     /// command prints what the agent does as it goes, a line at a time.
-    pub command: fn(program: &Path, prompt: &str, schema: &str) -> Command,
+    ///
+    /// `program` makes a command that runs the agent's program in the work
+    /// tree, for the recipe to give its arguments to. A recipe that has
+    /// something to ask the program first can run it for that as well.
+    pub command: fn(program: &dyn Fn() -> Command, prompt: &str, schema: &str) -> Result<Command>,
+    /// Whether the agent reads and searches files by running commands,
+    /// for want of tools that do. It is then told that it can run them,
+    /// and the command must keep what they run from changing files.
+    pub runs_commands: bool,
     /// What a line that the command printed says the agent is doing, if
     /// the line says.
     pub activity: fn(line: &str) -> Option<Activity>,
@@ -64,7 +75,7 @@ pub struct Recipe {
 /// Every agent Orbital knows, in the order they are listed to the user.
 pub const PROVIDERS: &[Provider] = &[
     Provider { name: "Claude Code", program: "claude", review: Some(claude::RECIPE) },
-    Provider { name: "Codex", program: "codex", review: None },
+    Provider { name: "Codex", program: "codex", review: Some(codex::RECIPE) },
     Provider { name: "Antigravity", program: "agy", review: Some(antigravity::RECIPE) },
     Provider { name: "Gemini CLI", program: "gemini", review: None },
     Provider { name: "OpenCode", program: "opencode", review: None },

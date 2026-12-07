@@ -18,6 +18,7 @@
 
 mod agent;
 mod app;
+mod cache;
 mod cursor;
 mod git;
 mod keys;

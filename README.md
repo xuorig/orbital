@@ -111,7 +111,8 @@ agent's reasons for thinking the change is right.
    to do. The agent answers by running `orbital summary`, with the summary on
    standard input. `R` again starts the review without waiting for it.
 2. The reviewer is given the summary, the changes and your comments so far. It
-   can read the repository, and can't change files or run commands. A review
+   can read the repository, and can't change files. Only Codex can run commands,
+   which is how it reads, and it runs them in a sandbox that can't write. A review
    takes a few minutes.
 3. What it finds is shown under the lines it is about, as suggestions. The cursor
    goes to the first, and `n` goes from one to the next. On a suggestion, `a`
@@ -127,12 +128,13 @@ many comments the agent suggested and how many are left to deal with.
 Only comments are sent. `S` sends the suggestions you accepted with the comments
 you wrote, and drops the rest. A new review replaces the suggestions of the last.
 
-Orbital can review with [Antigravity](https://antigravity.google)'s `agy` and with
-Claude Code's `claude`. When more than one is installed, `R` asks which: `j` and `k`
-move, `enter` or a reviewer's number picks, and `esc` cancels. It starts on the one
-you picked last, and the first time on one that isn't the agent that made the
-changes, since another agent has other blind spots. `orbital agents` lists the
-agents Orbital knows, where each is installed, and which can review.
+Orbital can review with Claude Code's `claude`, with [Codex](https://openai.com/codex)'s
+`codex` and with [Antigravity](https://antigravity.google)'s `agy`. When more than one
+is installed, `R` asks which: `j` and `k` move, `enter` or a reviewer's number picks,
+and `esc` cancels. It starts on the one you picked last, and the first time on one that
+isn't the agent that made the changes, since another agent has other blind spots.
+`orbital agents` lists the agents Orbital knows, where each is installed, and which can
+review.
 
 The reviewer is shown about 100 kB of changes at most. Past that, lock files are the
 first to be left out, and the files left out are named for the reviewer to read
@@ -223,6 +225,7 @@ The code is a Cargo workspace:
 - `src/reviewer.rs` words what a reviewer is asked and reads its findings, and
   `src/summary.rs` is how the agent's summary of its work gets to Orbital.
 - `src/update.rs` finds newer releases and installs them.
+- `src/cache.rs` says where the files that Orbital can make again are kept.
 - `crates/rex` is a small blocking client for the Rex server's control API.
 
 ```sh

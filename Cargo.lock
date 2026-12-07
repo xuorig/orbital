@@ -1029,6 +1029,7 @@ dependencies = [
  "rex",
  "serde",
  "serde_json",
+ "shlex",
 ]
 
 [[package]]

@@ -2,7 +2,6 @@
 //!
 //! Worked out with agy 1.5.25.
 
-use std::path::Path;
 use std::process::Command;
 
 use anyhow::{Result, bail};
@@ -11,7 +10,7 @@ use serde_json::Value;
 
 use super::{Activity, Recipe};
 
-pub const RECIPE: Recipe = Recipe { command, activity, answer };
+pub const RECIPE: Recipe = Recipe { command, runs_commands: false, activity, answer };
 
 /// Settings for the one run, which are never saved. Without a terminal agy
 /// edits files in the work tree unasked, and these rules are what stop it:
@@ -22,8 +21,8 @@ pub const RECIPE: Recipe = Recipe { command, activity, answer };
 /// terminal it has no tool that searches, other than a command.
 const SETTINGS: &str = r#"{"permissions":{"deny":["command(*)","write_file(*)"]}}"#;
 
-fn command(program: &Path, prompt: &str, schema: &str) -> Command {
-    let mut command = Command::new(program);
+fn command(program: &dyn Fn() -> Command, prompt: &str, schema: &str) -> Result<Command> {
+    let mut command = program();
     command
         // The prompt is attached to its flag, so that no other argument can
         // be taken for it. agy doesn't read a prompt from standard input.
@@ -33,7 +32,7 @@ fn command(program: &Path, prompt: &str, schema: &str) -> Command {
         // agy is given no time limit of its own: the one Orbital keeps is
         // the same for every reviewer.
         .args(["--settings", SETTINGS]);
-    command
+    Ok(command)
 }
 
 fn activity(line: &str) -> Option<Activity> {
@@ -121,7 +120,7 @@ mod tests {
 
     #[test]
     fn the_prompt_cannot_be_taken_for_a_flag() {
-        let command = command(Path::new("/bin/agy"), "--help me review", "{}");
+        let command = command(&|| Command::new("/bin/agy"), "--help me review", "{}").unwrap();
         let args: Vec<_> = command.get_args().map(|arg| arg.to_string_lossy().into_owned()).collect();
         assert_eq!(args[0], "--print=--help me review");
         assert!(args.contains(&SETTINGS.to_string()));

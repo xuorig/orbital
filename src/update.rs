@@ -10,6 +10,8 @@ use std::{env, fs};
 
 use anyhow::{Context, Result, bail, ensure};
 
+use crate::cache;
+
 const RELEASES: &str = "https://github.com/xuorig/orbital/releases";
 const INSTALLER: &str = "https://raw.githubusercontent.com/xuorig/orbital/main/install.sh";
 
@@ -132,9 +134,7 @@ fn remember(version: &str) {
 /// The file the latest release is remembered in. When it was written is
 /// when GitHub was last asked.
 fn memory() -> Option<PathBuf> {
-    let set = |name| env::var_os(name).filter(|value| !value.is_empty()).map(PathBuf::from);
-    let cache = set("XDG_CACHE_HOME").or_else(|| Some(set("HOME")?.join(".cache")))?;
-    Some(cache.join("orbital").join("latest-release"))
+    Some(cache::dir()?.join("latest-release"))
 }
 
 #[cfg(test)]

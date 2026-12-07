@@ -2,7 +2,6 @@
 //!
 //! Worked out with Claude Code 2.1.337.
 
-use std::path::Path;
 use std::process::Command;
 
 use anyhow::{Result, bail};
@@ -11,14 +10,14 @@ use serde_json::Value;
 
 use super::{Activity, Recipe};
 
-pub const RECIPE: Recipe = Recipe { command, activity, answer };
+pub const RECIPE: Recipe = Recipe { command, runs_commands: false, activity, answer };
 
 /// The only tools the reviewer has. None of them changes a file or runs a
 /// command, so there is nothing for it to be refused.
 const TOOLS: &str = "Read,Grep,Glob";
 
-fn command(program: &Path, prompt: &str, schema: &str) -> Command {
-    let mut command = Command::new(program);
+fn command(program: &dyn Fn() -> Command, prompt: &str, schema: &str) -> Result<Command> {
+    let mut command = program();
     command
         // The prompt comes first, where no flag that takes several values
         // can take it for one of them. It doesn't start with a dash, which
@@ -31,7 +30,7 @@ fn command(program: &Path, prompt: &str, schema: &str) -> Command {
         // The user's MCP servers have tools of their own, which could do
         // anything. And the review is no session to come back to.
         .args(["--strict-mcp-config", "--no-session-persistence"]);
-    command
+    Ok(command)
 }
 
 fn activity(line: &str) -> Option<Activity> {
@@ -96,7 +95,7 @@ mod tests {
 
     #[test]
     fn the_reviewer_gets_only_tools_that_read() {
-        let command = command(Path::new("/bin/claude"), "Review this.", "{}");
+        let command = command(&|| Command::new("/bin/claude"), "Review this.", "{}").unwrap();
         let args: Vec<_> = command.get_args().map(|arg| arg.to_string_lossy().into_owned()).collect();
         assert_eq!(&args[..2], ["--print", "Review this."]);
         let tools = args.iter().position(|arg| arg == "--tools").unwrap();

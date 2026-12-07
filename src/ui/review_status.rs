@@ -121,6 +121,7 @@ fn activity(doing: &Activity) -> String {
     match doing {
         Activity::Reading(path) => format!("reading {path}"),
         Activity::Searching(what) => format!("searching for {what}"),
+        Activity::Running(command) => format!("running {command}"),
         Activity::Thinking => "thinking".to_string(),
         Activity::Answering => "writing up what it found".to_string(),
     }
@@ -194,6 +195,7 @@ mod tests {
         let so_far = "Antigravity is reviewing the changes · 7s";
         assert_eq!(doing(Activity::Reading("src/app.rs".to_string())), format!("{so_far} · reading src/app.rs"));
         assert_eq!(doing(Activity::Searching("fn main".to_string())), format!("{so_far} · searching for fn main"));
+        assert_eq!(doing(Activity::Running("rg -n main src".to_string())), format!("{so_far} · running rg -n main src"));
         assert_eq!(doing(Activity::Thinking), format!("{so_far} · thinking"));
         assert_eq!(doing(Activity::Answering), format!("{so_far} · writing up what it found"));
 

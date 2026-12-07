@@ -100,11 +100,18 @@ fn review_within(
     mut doing: impl FnMut(Activity) + Send + 'static,
 ) -> Result<Outcome> {
     let Reviewer { name, path, recipe, dirs, .. } = &request.reviewer;
-    let mut command = (recipe.command)(path, &prompt(request), SCHEMA);
-    command.current_dir(&request.root).stdin(Stdio::null());
-    if let Ok(path) = env::join_paths(dirs) {
-        command.env("PATH", path);
-    }
+    // However its program is run, that is in the work tree, with nothing
+    // to read, and with the reviewer's directories to find programs in.
+    let program = || {
+        let mut command = Command::new(path);
+        command.current_dir(&request.root).stdin(Stdio::null());
+        if let Ok(path) = env::join_paths(dirs) {
+            command.env("PATH", path);
+        }
+        command
+    };
+    let command =
+        (recipe.command)(&program, &prompt(request), SCHEMA).with_context(|| format!("{name} could not review"))?;
     // The reviewer may name the work tree by the path it was started in,
     // or by the one that path leads to.
     let roots: Vec<PathBuf> = [Some(request.root.clone()), request.root.canonicalize().ok()].into_iter().flatten().collect();
@@ -326,11 +333,26 @@ Look for bugs, behaviour that the change breaks, cases it doesn't handle, and pl
 what it is meant to. Leave out style, naming and praise. Report a problem only when you can say how it goes \
 wrong: the input or situation, and the wrong result. A review that finds nothing is a good answer.
 
+",
+    );
+    // A reviewer that is told it can't run commands doesn't, and one that
+    // has no other way to read then reports what it didn't check.
+    prompt += match request.reviewer.recipe.runs_commands {
+        true => {
+            "\
+You are in the repository, and can read its files to check a suspicion before you report it, by running \
+commands such as `grep` and `cat`. Your commands run in a sandbox that can only read: nothing you run can \
+change a file.
+"
+        }
+        false => {
+            "\
 You are in the repository, and can read its files with your file viewing and search tools, to check a \
 suspicion before you report it. You can't run commands or change files, and trying to may end the review \
 with no answer.
-",
-    );
+"
+        }
+    };
     if let Some(summary) = &request.summary {
         prompt += "\n## What the changes are for\n\n";
         prompt += "The agent that made the changes describes their purpose this way. ";
@@ -423,6 +445,8 @@ fn parse(answer: &str) -> Result<Vec<Finding>> {
 mod tests {
     use std::sync::mpsc::channel;
 
+    use anyhow::ensure;
+
     use super::*;
     use crate::git::parse_diff;
     use crate::providers::Recipe;
@@ -435,7 +459,8 @@ mod tests {
 
     fn request(changes: &str) -> Request {
         let reviewer = shell(Recipe {
-            command: |program, _, _| Command::new(program),
+            command: |program, _, _| Ok(program()),
+            runs_commands: false,
             activity: |_| None,
             answer: |_, _| bail!("unused"),
         });
@@ -522,6 +547,20 @@ mod tests {
     }
 
     #[test]
+    fn the_prompt_says_how_the_reviewer_can_read() {
+        let mut request = request("=== a.rs (modified)\n");
+        let with_tools = prompt(&request);
+        assert!(with_tools.contains("a good answer.\n\nYou are in the repository, and can read its files with your"));
+        assert!(with_tools.contains("You can't run commands or change files"));
+
+        request.reviewer.recipe.runs_commands = true;
+        let with_commands = prompt(&request);
+        assert!(with_commands.contains("by running commands such as `grep` and `cat`."));
+        assert!(with_commands.contains("nothing you run can change a file.\n\n## The changes"));
+        assert!(!with_commands.contains("You can't run commands"));
+    }
+
+    #[test]
     fn text_too_long_is_cut_at_a_line() {
         let line = "1 1   é\n";
         let cut = cut_short(&line.repeat(100), 300, "the changes");
@@ -578,13 +617,13 @@ mod tests {
     fn a_review_runs_the_recipe_in_the_work_tree() {
         // An agent that answers with one finding, on the line that names
         // the directory it runs in.
-        fn command(program: &Path, prompt: &str, schema: &str) -> Command {
+        fn command(program: &dyn Fn() -> Command, prompt: &str, schema: &str) -> Result<Command> {
             assert!(prompt.contains("=== a.rs (modified)") && schema.contains("findings"));
-            let mut command = Command::new(program);
+            let mut command = program();
             let script = r#"echo reads "$PWD/src/a.rs"; echo reads "$PWD/src/a.rs"; echo reads /etc/hosts; echo thinks
 printf '{"findings":[{"path":"%s","line":1,"side":"new","quoted":"","comment":"%s"}]}' "$PWD" "$PATH""#;
             command.args(["-c", script]);
-            command
+            Ok(command)
         }
         let mut request = request("=== a.rs (modified)\n");
         // The lines before the answer say what the agent is doing.
@@ -595,7 +634,7 @@ printf '{"findings":[{"path":"%s","line":1,"side":"new","quoted":"","comment":"%
             }
         }
         let answer = |stdout: &str, _: &str| Ok(stdout.lines().last().unwrap_or_default().to_string());
-        request.reviewer = shell(Recipe { command, activity, answer });
+        request.reviewer = shell(Recipe { command, runs_commands: false, activity, answer });
 
         let (doing, done) = channel();
         let outcome = review(&request, move |activity| drop(doing.send(activity))).unwrap();
@@ -610,20 +649,49 @@ printf '{"findings":[{"path":"%s","line":1,"side":"new","quoted":"","comment":"%
         assert_eq!(Path::new(&finding.path).canonicalize().unwrap(), env::temp_dir().canonicalize().unwrap());
         assert_eq!(finding.text, "/one:/two");
 
-        request.reviewer = shell(Recipe { command, activity, answer: |_, _| bail!("no answer") });
+        request.reviewer = shell(Recipe { command, runs_commands: false, activity, answer: |_, _| bail!("no answer") });
         assert_eq!(review(&request, |_| {}).unwrap_err().to_string(), "no answer");
     }
 
     #[test]
-    fn a_reviewer_that_takes_too_long_is_stopped() {
-        fn command(program: &Path, _: &str, _: &str) -> Command {
-            let mut command = Command::new(program);
-            // By its full path: the PATH is the reviewer's directories.
-            command.args(["-c", "exec /bin/sleep 30"]);
-            command
+    fn a_recipe_can_ask_its_program_something_first() {
+        // An agent that is asked where it runs and what its PATH is, and
+        // then run to answer with what it said.
+        fn command(program: &dyn Fn() -> Command, _: &str, _: &str) -> Result<Command> {
+            let asked = program().args(["-c", r#"printf '%s in %s' "$PATH" "$PWD""#]).output()?;
+            let said = String::from_utf8_lossy(&asked.stdout).into_owned();
+            ensure!(!said.contains("refuse"), "It refused to say");
+            let mut command = program();
+            command.args(["-c", r#"printf '{"findings":[{"path":"a.rs","line":1,"comment":"%s"}]}' "$1""#, "sh", &said]);
+            Ok(command)
         }
         let mut request = request("");
-        request.reviewer = shell(Recipe { command, activity: |_| None, answer: |stdout, _| Ok(stdout.to_string()) });
+        let answer = |stdout: &str, _: &str| Ok(stdout.to_string());
+        request.reviewer = shell(Recipe { command, runs_commands: false, activity: |_| None, answer });
+
+        let outcome = review(&request, |_| {}).unwrap();
+        let [finding] = outcome.findings.as_slice() else { panic!("expected one finding") };
+        let (path, dir) = finding.text.split_once(" in ").unwrap();
+        assert_eq!(path, "/one:/two");
+        assert_eq!(Path::new(dir).canonicalize().unwrap(), env::temp_dir().canonicalize().unwrap());
+
+        // A recipe that can't make its command is why the review failed.
+        request.reviewer.dirs = vec![PathBuf::from("/refuse")];
+        let error = review(&request, |_| {}).unwrap_err();
+        assert_eq!(format!("{error:#}"), "Test could not review: It refused to say");
+    }
+
+    #[test]
+    fn a_reviewer_that_takes_too_long_is_stopped() {
+        fn command(program: &dyn Fn() -> Command, _: &str, _: &str) -> Result<Command> {
+            let mut command = program();
+            // By its full path: the PATH is the reviewer's directories.
+            command.args(["-c", "exec /bin/sleep 30"]);
+            Ok(command)
+        }
+        let mut request = request("");
+        let answer = |stdout: &str, _: &str| Ok(stdout.to_string());
+        request.reviewer = shell(Recipe { command, runs_commands: false, activity: |_| None, answer });
 
         let started = Instant::now();
         let error = review_within(&request, Duration::from_millis(300), |_| {}).unwrap_err();

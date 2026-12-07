@@ -623,7 +623,8 @@ fn review(app: &mut App, findings: Vec<Finding>) {
 /// An installed agent that can review, which is never run.
 fn reviewer(name: &'static str, program: &'static str) -> Reviewer {
     let recipe = Recipe {
-        command: |program, _, _| std::process::Command::new(program),
+        command: |program, _, _| Ok(program()),
+        runs_commands: false,
         activity: |_| None,
         answer: |_, _| bail!("unused"),
     };
