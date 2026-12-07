@@ -10,7 +10,8 @@
 //!   the commands that change it.
 //!
 //! `agent` is the connection to the agent's pane in Rex, `watch` notices
-//! when files change on disk, and `saved` keeps the review between runs.
+//! when files change on disk, `saved` keeps the review between runs, and
+//! `update` finds and installs newer releases.
 
 mod agent;
 mod app;
@@ -20,6 +21,7 @@ mod keys;
 mod review;
 mod saved;
 mod ui;
+mod update;
 mod watch;
 
 use std::path::Path;
@@ -28,7 +30,8 @@ use std::thread;
 use std::time::Duration;
 
 use anyhow::Result;
-use clap::Parser;
+use clap::builder::FalseyValueParser;
+use clap::{Parser, Subcommand};
 use ratatui::DefaultTerminal;
 use ratatui::crossterm::event::{self, Event, KeyEvent, KeyEventKind};
 
@@ -47,6 +50,19 @@ struct Cli {
     /// The Rex block (pane) the agent runs in.
     #[arg(long, env = "ORBITAL_AGENT_BLOCK")]
     agent_block: Option<String>,
+
+    /// Don't ask GitHub, once a day, whether there is a newer release.
+    #[arg(long, env = "ORBITAL_NO_UPDATE_CHECK", value_parser = FalseyValueParser::new())]
+    no_update_check: bool,
+
+    #[command(subcommand)]
+    command: Option<CliCommand>,
+}
+
+#[derive(Subcommand)]
+enum CliCommand {
+    /// Install the latest release over this one.
+    Update,
 }
 
 /// Something the main loop reacts to. Each kind comes from a thread of its
@@ -57,19 +73,27 @@ enum Message {
     Resized,
     /// Files in the work tree changed.
     FilesChanged,
+    /// There is a release newer than this build.
+    UpdateAvailable(String),
 }
 
 fn main() -> Result<()> {
     let cli = Cli::parse();
+    if let Some(CliCommand::Update) = cli.command {
+        return update::install();
+    }
     let agent = cli.agent_block.map(Agent::connect);
     let mut app = App::new(std::env::current_dir()?, agent);
 
-    ratatui::run(|terminal| run(terminal, &mut app))
+    ratatui::run(|terminal| run(terminal, &mut app, !cli.no_update_check))
 }
 
-fn run(terminal: &mut DefaultTerminal, app: &mut App) -> Result<()> {
+fn run(terminal: &mut DefaultTerminal, app: &mut App, check_for_update: bool) -> Result<()> {
     let (sender, messages) = mpsc::channel();
     read_keys(sender.clone());
+    if check_for_update {
+        look_for_update(sender.clone());
+    }
 
     // The watch on the work tree, or why it couldn't start, once tried.
     let mut watch: Option<Result<Watch>> = None;
@@ -108,6 +132,7 @@ fn run(terminal: &mut DefaultTerminal, app: &mut App) -> Result<()> {
                     }
                 }
                 Message::FilesChanged => files_changed = true,
+                Message::UpdateAvailable(version) => app.update = Some(version),
                 // Drawing again is all that a new size calls for.
                 Message::Resized => {}
             }
@@ -134,6 +159,16 @@ fn read_keys(sender: Sender<Message>) {
             if sender.send(message).is_err() {
                 return;
             }
+        }
+    });
+}
+
+/// Sends the latest release, if it is newer than this build, from a thread
+/// that can take as long as GitHub does to answer.
+fn look_for_update(sender: Sender<Message>) {
+    thread::spawn(move || {
+        if let Some(version) = update::available() {
+            let _ = sender.send(Message::UpdateAvailable(version));
         }
     });
 }

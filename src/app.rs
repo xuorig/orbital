@@ -43,6 +43,8 @@ pub struct App {
     pub agent: Option<Agent>,
     /// What the last command has to say. The next command clears it.
     pub notice: Option<Notice>,
+    /// The version of a release newer than this build, once one is known.
+    pub update: Option<String>,
     pub should_quit: bool,
     /// The selected row of the screen, and how far the screen is scrolled.
     cursor: Cursor,
@@ -126,6 +128,7 @@ impl App {
             review: Review::default(),
             agent,
             notice: None,
+            update: None,
             should_quit: false,
             cursor: Cursor::default(),
             confirming: None,

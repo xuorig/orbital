@@ -22,8 +22,8 @@ curl -fsSL https://raw.githubusercontent.com/xuorig/orbital/main/install.sh | sh
 ```
 
 This puts `orbital` in `~/.local/bin`, and `orbital.lua` beside your Rex config.
-Run it again to update. `ORBITAL_INSTALL_DIR` chooses another directory for the
-program, and `ORBITAL_VERSION` a release other than the latest, such as `v0.1.0`.
+`ORBITAL_INSTALL_DIR` chooses another directory for the program, and
+`ORBITAL_VERSION` a release other than the latest, such as `v0.1.0`.
 
 Then load the action from `~/.config/rex/init.lua`, bind it to a key, and run
 `rex config reload`:
@@ -38,6 +38,26 @@ To build it yourself instead, with a Rust toolchain, clone the repository and ru
 ```sh
 cargo install --path .
 ln -s "$PWD/rex/orbital.lua" ~/.config/rex/orbital.lua
+```
+
+### Updates
+
+Once a day, Orbital asks GitHub which release is the latest. When that one is newer
+than the one running, the header says so:
+
+```
+orbital update → 0.2.0
+```
+
+`orbital update` installs it, by running the installer again where Orbital is
+installed. Run `rex config reload` after, in case the action changed. A pane that
+is open keeps the version it started with.
+
+To stop Orbital asking, bind the action with `update_check = false`, or set
+`ORBITAL_NO_UPDATE_CHECK=1` where Orbital runs:
+
+```lua
+rex.bind("ctrl+a>o", "orbital", { update_check = false })
 ```
 
 ## Use
@@ -152,6 +172,7 @@ The code is a Cargo workspace:
   change, and `src/keys.rs` turns key presses into commands.
 - `src/agent.rs` is the connection to the agent's pane.
 - `src/watch.rs` notices when files change on disk.
+- `src/update.rs` finds newer releases and installs them.
 - `crates/rex` is a small blocking client for the Rex server's control API.
 
 ```sh

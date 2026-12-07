@@ -16,7 +16,8 @@ rex.action{
   category = "Orbital",
   keywords = "diff review comments agent",
   -- bin overrides the program to run, for trying a development build.
-  args = { bin = "string?", focus = "boolean?" },
+  -- update_check = false stops orbital asking GitHub for newer releases.
+  args = { bin = "string?", focus = "boolean?", update_check = "boolean?" },
   run = function(ctx, args)
     local agent = ctx.block_id
 
@@ -28,6 +29,11 @@ rex.action{
     local focus = args.focus
     if focus == nil then focus = true end
 
+    local command = { args.bin or "orbital", "--agent-block", agent }
+    if args.update_check == false then
+      table.insert(command, "--no-update-check")
+    end
+
     local result, err = rex.session.new_split{
       anchor_id = agent,
       direction = "horizontal",
@@ -38,7 +44,7 @@ rex.action{
         flavor = terminal .. ".shell",
         label = "orbital",
         options = {
-          command = { args.bin or "orbital", "--agent-block", agent },
+          command = command,
           cwd = cwd,
         },
       },

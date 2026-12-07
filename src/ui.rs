@@ -76,10 +76,14 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
     app.set_window(height, cursor.offset);
 }
 
-/// The screen's title on the left. On the right, how many comments are
-/// waiting to be sent, and the agent's pane.
+/// The screen's title on the left. On the right, a newer release if there
+/// is one, how many comments are waiting to be sent, and the agent's pane.
 fn draw_header(frame: &mut Frame, area: Rect, title: Line, app: &App) {
     let mut status = Vec::new();
+    if let Some(version) = &app.update {
+        // The command to run, and the version it gets.
+        status.push(Span::styled(format!("orbital update → {version}  "), theme::KEY));
+    }
     if !app.review.is_empty() {
         let count = comment_count(app.review.len());
         status.push(Span::styled(format!("{count}  "), theme::COMMENT));
