@@ -2,11 +2,11 @@
 
 use ratatui::Frame;
 use ratatui::layout::Rect;
-use ratatui::style::Stylize;
+use ratatui::style::{Style, Stylize};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Clear, Paragraph};
+use ratatui::widgets::{Block, BorderType, Clear, Padding, Paragraph};
 
-use super::theme;
+use super::theme::{self, Tints};
 use crate::app::Offered;
 
 /// What stands for a model that is left to the agent.
@@ -16,14 +16,21 @@ const OWN_MODEL: &str = "default model";
 /// number and what it would review with, and a bar beside the `selected`
 /// one. `author` is the program of the agent that made the changes, which
 /// is pointed out when it is one of them: a review by another agent is
-/// worth more.
-pub fn render(frame: &mut Frame, area: Rect, offered: &[Offered], selected: usize, author: Option<&str>) {
+/// worth more. With `tints`, the box is a shade apart from the page.
+pub fn render(
+    frame: &mut Frame,
+    area: Rect,
+    offered: &[Offered],
+    selected: usize,
+    author: Option<&str>,
+    tints: Option<&Tints>,
+) {
     let lines = lines(offered, selected, author);
     let title = " Review with ";
     let widest = lines.iter().map(Line::width).max().unwrap_or(0).max(title.len() + 2);
-    // The box is the lines and a border around them, and never larger than
-    // the page.
-    let width = (widest as u16 + 2).min(area.width);
+    // The box is the lines, a column on each side of them and a border
+    // around that, and never larger than the page.
+    let width = (widest as u16 + 4).min(area.width);
     let height = (lines.len() as u16 + 2).min(area.height);
     let around = Rect {
         x: area.x + (area.width - width) / 2,
@@ -31,7 +38,12 @@ pub fn render(frame: &mut Frame, area: Rect, offered: &[Offered], selected: usiz
         width,
         height,
     };
-    let block = Block::bordered().title(title).border_style(theme::SUGGESTION);
+    let block = Block::bordered()
+        .border_type(BorderType::Rounded)
+        .border_style(theme::SUGGESTION)
+        .title(Line::from(title).bold())
+        .padding(Padding::horizontal(1))
+        .style(tints.map_or(Style::new(), |tints| Style::new().bg(tints.panel)));
     frame.render_widget(Clear, around);
     frame.render_widget(Paragraph::new(lines).block(block), around);
 }

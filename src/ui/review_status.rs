@@ -13,7 +13,8 @@ use ratatui::style::{Style, Stylize};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::Block;
 
-use super::{Hints, hint_spans, theme};
+use super::theme::{self, Tints};
+use super::{Hints, hint_spans};
 use crate::app::{App, Reviewed, Reviewing, SUGGESTION_MARK};
 use crate::providers::Activity;
 use crate::review::comment_count;
@@ -137,15 +138,22 @@ fn elapsed(time: Duration) -> String {
 }
 
 /// Draws the status on the left of its row, and its keys on the right. In
-/// a row too narrow for both, the keys are what is cut.
-pub fn render(frame: &mut Frame, area: Rect, status: &Status) {
+/// a row too narrow for both, the keys are what is cut. With `tints`, the
+/// bar of a review that is awaited is a shade of the color it would be.
+pub fn render(frame: &mut Frame, area: Rect, status: &Status, tints: Option<&Tints>) {
     let (text, hints) = match status.state {
         State::Waiting(waited) => {
-            // The whole row is a bar, with everything on it in one style.
-            frame.render_widget(Block::new().style(theme::WAITING), area);
+            // The whole row is a bar. Without a shade for it, everything
+            // on it is in one style.
+            let bar = tints.map_or(theme::WAITING, |tints| Style::new().bg(tints.waiting));
+            frame.render_widget(Block::new().style(bar), area);
             let turning = TURNING[(waited.as_millis() / STEP.as_millis()) as usize % TURNING.len()];
+            let mark = match tints {
+                Some(_) => Span::styled(format!(" {turning} "), theme::SUGGESTION),
+                None => Span::raw(format!(" {turning} ")),
+            };
             let keys = status.hints.iter().map(|(keys, action)| format!(" {keys} {action} "));
-            (Line::from(format!(" {turning} {}", status.text)).bold(), Line::from(keys.collect::<String>()))
+            (Line::from(vec![mark, Span::raw(status.text.as_str())]).bold(), Line::from(keys.collect::<String>()))
         }
         State::Ended | State::Failed => {
             let style = if status.state == State::Failed { theme::ERROR } else { Style::new() };
@@ -256,7 +264,7 @@ mod tests {
         let drawn = |waited: Duration, width: u16| {
             let status = status(Some(&reviewing), None, 0, 0, since + waited).unwrap();
             let mut terminal = Terminal::new(TestBackend::new(width, 1)).unwrap();
-            terminal.draw(|frame| render(frame, frame.area(), &status)).unwrap();
+            terminal.draw(|frame| render(frame, frame.area(), &status, None)).unwrap();
             terminal.backend().buffer().clone()
         };
         let text = |buffer: &ratatui::buffer::Buffer| buffer.content.iter().map(|cell| cell.symbol()).collect::<String>();
@@ -269,10 +277,21 @@ mod tests {
         assert!(text(&drawn(STEP, 50)).starts_with(" ⠙ "));
         assert!(text(&drawn(STEP * TURNING.len() as u32, 50)).starts_with(" ⠋ "));
 
+        // Where the terminal says its colors, the bar is a shade of
+        // magenta, and the text on it is the terminal's own.
+        let tints = Tints::new(crate::ui::theme::tests::DARK);
+        let waiting = status(Some(&reviewing), None, 0, 0, since).unwrap();
+        let mut terminal = Terminal::new(TestBackend::new(50, 1)).unwrap();
+        terminal.draw(|frame| render(frame, frame.area(), &waiting, Some(&tints))).unwrap();
+        let shaded = terminal.backend().buffer();
+        assert_eq!(text(shaded), text(&bar));
+        assert!(shaded.content.iter().all(|cell| cell.bg == tints.waiting));
+        assert_eq!((shaded[(1, 0)].fg, shaded[(3, 0)].fg), (Color::Magenta, Color::Reset));
+
         // How a review ended is no bar.
         let ended = status(None, Some(&Reviewed::Failed("no answer".to_string())), 0, 0, since).unwrap();
         let mut terminal = Terminal::new(TestBackend::new(50, 1)).unwrap();
-        terminal.draw(|frame| render(frame, frame.area(), &ended)).unwrap();
+        terminal.draw(|frame| render(frame, frame.area(), &ended, None)).unwrap();
         assert!(terminal.backend().buffer().content.iter().all(|cell| cell.bg == Color::Reset));
     }
 

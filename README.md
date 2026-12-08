@@ -91,7 +91,12 @@ changes can be reviewed without leaving the page. A larger diff starts closed;
 | `r` | Read the changes again |
 | `q` | Go back to the main page, or quit from it |
 
-While you write a comment, `enter` saves it and `esc` cancels.
+While you write a comment, it is shown whole above the key hints, as an agent
+shows its prompt. `enter` saves it and `esc` cancels.
+
+Orbital writes in your terminal's own colours. Where the terminal says what they
+are, as Rex does, changed lines, comments and the selected row also have a shade
+of them behind, which follows your theme.
 
 <p align="center">
   <img src="docs/screenshots/2-file.png" alt="One file given the whole screen, with a comment being written under a line" width="680">
@@ -285,6 +290,7 @@ The code is a Cargo workspace:
 - `src/saved.rs` keeps the review on disk between runs.
 - `src/config.rs` reads your settings, and a repository's instructions.
 - `src/ui` draws, and decides nothing.
+- `src/terminal.rs` asks the terminal what its colours are.
 - `src/app.rs` holds the state, `src/app/rows.rs` lays out the rows of a screen,
   `src/app/place.rs` keeps the cursor and the comments on their lines as rows
   change, `src/cursor.rs` is the selected row and how far the screen is scrolled,

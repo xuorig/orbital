@@ -3,6 +3,8 @@
 //! itself shows only its diff. Either way, comments sit under the lines
 //! they are about, and so do the comments a reviewing agent suggests.
 
+use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
+
 use crate::git::{DiffLine, FileChange, FileDiff, Hunk, LineKind};
 use crate::review::{Anchor, Review, Side};
 
@@ -19,7 +21,7 @@ pub const SUGGESTION_MARK: &str = "✦ ";
 /// the screen.
 const NARROWEST_SUGGESTION: usize = 16;
 
-/// How many columns come before the `└` of a comment, after the row's
+/// How many columns come before the mark of a comment, after the row's
 /// marker: the diff's indent, two line numbers of `number_width` digits,
 /// the space after each, and the sign and its space.
 pub fn comment_gutter(indent: usize, number_width: usize) -> usize {
@@ -152,11 +154,11 @@ pub fn screen_rows<'a>(
     columns: usize,
 ) -> Vec<ViewRow<'a>> {
     // How many columns a suggestion's text has in a diff set in by `indent`:
-    // what the marker, the gutter, the `└ ` and the mark leave.
+    // what the marker, the gutter and the mark leave.
     let room = |file: &FileView, indent: usize| match columns {
         0 => usize::MAX,
         columns => {
-            let before = 1 + comment_gutter(indent, file.number_width) + 2 + SUGGESTION_MARK.chars().count();
+            let before = 1 + comment_gutter(indent, file.number_width) + SUGGESTION_MARK.width();
             columns.saturating_sub(before).max(NARROWEST_SUGGESTION)
         }
     };
@@ -255,22 +257,32 @@ pub fn has_line(file: &FileView, anchor: Anchor, quoted: &str) -> bool {
     file.diff.lines().any(|line| anchor_of(line) == Some(anchor) && line.text == quoted)
 }
 
-/// Breaks `text` into rows of at most `room` characters, between words
-/// where it can. A word longer than a row is broken where the row ends.
+/// Breaks `text` into rows of at most `room` columns, between words where
+/// it can. A word longer than a row is broken where the row ends. Columns
+/// are counted as the terminal shows them, where a character may take two.
 pub fn wrap(text: &str, room: usize) -> Vec<&str> {
     let room = room.max(1);
     let mut rows = Vec::new();
     let mut rest = text.trim();
-    while rest.chars().count() > room {
-        // Where the first character that doesn't fit starts.
-        let limit = rest.char_indices().nth(room).map_or(rest.len(), |(at, _)| at);
+    while rest.width() > room {
+        // Where the first character that doesn't fit starts. The first of
+        // a row is given its place even when it is wider than the row.
+        let mut columns = 0;
+        let mut past = rest.char_indices().skip_while(|(at, character)| {
+            columns += character.width().unwrap_or(0);
+            *at == 0 || columns <= room
+        });
+        let limit = past.next().map_or(rest.len(), |(at, _)| at);
         let fits_whole = rest[limit..].starts_with(char::is_whitespace);
         let last_space = rest[..limit].rfind(char::is_whitespace).filter(|_| !fits_whole);
         let end = last_space.unwrap_or(limit);
         rows.push(rest[..end].trim_end());
         rest = rest[end..].trim_start();
     }
-    rows.push(rest);
+    // Nothing is left over when the last character was wider than its row.
+    if !rest.is_empty() || rows.is_empty() {
+        rows.push(rest);
+    }
     rows
 }
 
@@ -323,5 +335,15 @@ mod tests {
         // Even a row of no width makes progress.
         assert_eq!(wrap("ab", 0), ["a", "b"]);
         assert_eq!(wrap("", 5), [""]);
+    }
+
+    #[test]
+    fn a_wide_character_counts_for_the_two_columns_it_takes() {
+        // Six characters, and twelve columns.
+        assert_eq!(wrap("日本語日本語", 6), ["日本語", "日本語"]);
+        assert_eq!(wrap("日本語日本語", 5), ["日本", "語日", "本語"]);
+        assert_eq!(wrap("ab 日本語", 6), ["ab", "日本語"]);
+        // One that is wider than a row has a row to itself.
+        assert_eq!(wrap("日本", 1), ["日", "本"]);
     }
 }

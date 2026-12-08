@@ -853,10 +853,10 @@ fn a_long_suggestion_takes_as_many_rows_as_it_needs() {
     review(&mut app, vec![finding("a.rs", 2, "SECOND", "one two three four five six seven eight nine ten")]);
     assert_eq!(row_kinds(&app), "hlllsl");
 
-    // The marker, two line numbers and the signs take eleven columns, and
-    // leave the text twenty.
+    // The marker, two line numbers, the sign and the suggestion's mark
+    // take nine columns, and leave the text twenty.
     assert!(app.on_suggestion());
-    app.set_columns(31);
+    app.set_columns(29);
     assert_eq!(row_kinds(&app), "hlllsssl");
     let texts: Vec<&str> = app.rows().iter().filter_map(|row| match &row.kind {
         RowKind::Suggestion(row) => Some(row.text),
@@ -944,7 +944,7 @@ fn a_draft_from_a_suggestion_outlives_the_next_review() {
 fn going_to_a_suggestion_shows_all_of_its_rows() {
     let mut app = app_with_open_diff();
     review(&mut app, vec![finding("a.rs", 3, "third", "one two three four five six seven eight nine ten")]);
-    app.set_columns(31);
+    app.set_columns(29);
     assert_eq!(row_kinds(&app), "hllllsss");
 
     // A window of five rows shows the suggestion's first row with a line

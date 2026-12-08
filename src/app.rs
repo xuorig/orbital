@@ -27,7 +27,7 @@ use place::{Place, PlaceKind, add_suggestion, find_place, follow, place_at, plac
 use rows::{anchor_of, file_at, screen_rows};
 pub use rows::{
     CommentRow, Draft, FileView, NESTED_INDENT, RowKind, SUGGESTION_DETACHED, SUGGESTION_MARK, SuggestionRow,
-    ViewRow, comment_gutter, detached_label,
+    ViewRow, comment_gutter, detached_label, wrap,
 };
 
 pub struct App {

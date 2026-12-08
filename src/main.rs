@@ -29,6 +29,7 @@ mod review;
 mod reviewer;
 mod saved;
 mod summary;
+mod terminal;
 mod ui;
 mod update;
 mod watch;
@@ -153,6 +154,9 @@ fn print_agents() {
 }
 
 fn run(terminal: &mut DefaultTerminal, app: &mut App, check_for_update: bool) -> Result<()> {
+    // The terminal answers where keys are read, so it is asked for its
+    // colors before anything reads them.
+    let tints = terminal::colors().map(ui::Tints::new);
     let (sender, messages) = mpsc::channel();
     read_keys(sender.clone());
     if check_for_update {
@@ -177,7 +181,7 @@ fn run(terminal: &mut DefaultTerminal, app: &mut App, check_for_update: bool) ->
         }
 
         app.tick();
-        terminal.draw(|frame| ui::draw(frame, app))?;
+        terminal.draw(|frame| ui::draw(frame, app, tints.as_ref()))?;
 
         // Wait for the next message, for at most one tick, and take with
         // it the ones that have queued up behind it. However many times the
