@@ -40,7 +40,7 @@ fn long_diff() -> FileDiff {
 
 /// An app on the main page, with these files changed.
 fn app_with(files: Vec<(&str, FileDiff)>) -> App {
-    let mut app = App::new(PathBuf::from("/nonexistent/orbital-test"), None);
+    let mut app = App::new(PathBuf::from("/nonexistent/orbital-test"), None, Config::default());
     reread(&mut app, files.into_iter().map(|(path, diff)| (change(path), diff)).collect());
     app
 }
@@ -488,7 +488,7 @@ fn paths(app: &App) -> Vec<(&str, bool)> {
 #[test]
 fn what_the_agent_commits_stays_in_view() {
     let temp = repo_with_two_changes("app-commit");
-    let mut app = App::new(temp.dir.clone(), None);
+    let mut app = App::new(temp.dir.clone(), None, Config::default());
     assert_eq!(app.files.len(), 2);
     assert!(app.base_label.starts_with("since start ("));
 
@@ -508,7 +508,7 @@ fn what_the_agent_commits_stays_in_view() {
 #[test]
 fn reviewed_files_close_and_open_again_when_they_change() {
     let temp = repo_with_two_changes("app-reviewed");
-    let mut app = App::new(temp.dir.clone(), None);
+    let mut app = App::new(temp.dir.clone(), None, Config::default());
     assert_eq!(row_kinds(&app), "fhll fhll");
 
     // Marking shows what changes from then on, which is nothing yet.
@@ -531,7 +531,7 @@ fn reviewed_files_close_and_open_again_when_they_change() {
 #[test]
 fn a_file_closed_by_hand_opens_again_when_it_changes_after_review() {
     let temp = repo_with_two_changes("app-fold");
-    let mut app = App::new(temp.dir.clone(), None);
+    let mut app = App::new(temp.dir.clone(), None, Config::default());
     press(&mut app, &[Command::MarkReviewed, Command::CycleBase]);
     assert_eq!(paths(&app), [("a.txt", true), ("b.txt", true)]);
     // Opened by hand while reviewed, then closed again.
@@ -547,7 +547,7 @@ fn a_file_closed_by_hand_opens_again_when_it_changes_after_review() {
 #[test]
 fn the_review_is_kept_between_runs() {
     let temp = repo_with_two_changes("app-saved");
-    let mut app = App::new(temp.dir.clone(), None);
+    let mut app = App::new(temp.dir.clone(), None, Config::default());
     // On the added line of a.txt.
     press(&mut app, &[DOWN, DOWN, DOWN]);
     comment(&mut app, "why more?");
@@ -555,7 +555,7 @@ fn the_review_is_kept_between_runs() {
     app.persist();
     drop(app);
 
-    let mut app = App::new(temp.dir.clone(), None);
+    let mut app = App::new(temp.dir.clone(), None, Config::default());
     let anchor = Anchor { line: 2, side: Side::New };
     assert_eq!(app.review.get("a.txt", anchor).unwrap().text, "why more?");
     assert!(matches!(&app.notice, Some(Notice::Info(text)) if text.starts_with("Restored 1 comment")));
@@ -583,7 +583,7 @@ fn deleting_every_comment_asks_first() {
 #[test]
 fn a_review_whose_snapshot_git_cleaned_away_falls_back_to_the_start() {
     let temp = repo_with_two_changes("app-pruned");
-    let mut app = App::new(temp.dir.clone(), None);
+    let mut app = App::new(temp.dir.clone(), None, Config::default());
     app.handle(Command::MarkReviewed);
     assert_eq!(app.base, Base::LastReview);
 
@@ -1210,4 +1210,101 @@ fn press_picks(app: &mut App, picks: &[Pick]) {
     for pick in picks {
         app.pick(*pick);
     }
+}
+
+/// An app with `a.rs` changed, whose user has these settings.
+fn app_with_settings(config: Config) -> App {
+    let mut app = App::new(PathBuf::from("/nonexistent/orbital-test"), None, config);
+    reread(&mut app, vec![(change("a.rs"), parse_diff(DIFF))]);
+    app
+}
+
+#[test]
+fn the_settings_say_who_reviews_and_with_what_until_another_is_picked() {
+    let large = ModelChoice { model: Some("large".to_string()), effort: Some("high".to_string()) };
+    let mut app = app_with_settings(Config {
+        reviewer: Some("two".to_string()),
+        models: BTreeMap::from([("two".to_string(), large.clone())]),
+        ..Config::default()
+    });
+    app.set_reviewers(vec![reviewer("One", "one"), reviewer("Two", "two")]);
+    app.set_models("two", vec![model("large", &["low", "high"]), model("small", &["low"])]);
+    let selected = |app: &App| app.picker().map(|(offered, selected)| offered[selected].reviewer.program);
+
+    // The picker starts on the reviewer that the settings name, with the
+    // model and the effort they give it. Neither is a pick to keep.
+    app.handle(Command::Review);
+    assert_eq!(selected(&app), Some("two"));
+    assert_eq!(offered_with(&app), ["- -", "LARGE high"]);
+    assert!(app.choices.is_empty());
+    app.pick(Pick::Choose);
+    assert_eq!(app.take_review_request().unwrap().with, large);
+    review(&mut app, Vec::new());
+
+    // What is picked here comes before the settings, and so does leaving
+    // the model to the agent, which the settings don't.
+    app.handle(Command::Review);
+    app.pick(Pick::NextModel);
+    assert_eq!(offered_with(&app), ["- -", "SMALL -"]);
+    app.pick(Pick::NextModel);
+    assert_eq!(offered_with(&app), ["- -", "- -"]);
+    assert_eq!(app.choices["two"], ModelChoice::default());
+    app.pick(Pick::NextEffort);
+    assert_eq!(offered_with(&app), ["- -", "- low"]);
+    // Back on what the settings say, there is no pick to keep.
+    press_picks(&mut app, &[Pick::NextModel, Pick::NextEffort]);
+    assert_eq!(offered_with(&app), ["- -", "LARGE high"]);
+    assert!(app.choices.is_empty());
+
+    // The reviewer picked last comes before the one the settings name.
+    press_picks(&mut app, &[Pick::Up, Pick::Choose]);
+    review(&mut app, Vec::new());
+    app.handle(Command::Review);
+    assert_eq!(selected(&app), Some("one"));
+}
+
+#[test]
+fn a_reviewer_is_given_what_the_user_and_the_repository_ask_of_a_review() {
+    let temp = repo_with_two_changes("app-instructions");
+    let config = Config { instructions: Some("We target Rust 1.85.".to_string()), ..Config::default() };
+    let mut app = App::new(temp.dir.clone(), None, config);
+    app.set_reviewers(vec![reviewer("Tester", "tester")]);
+    /// What a reviewer is given by a review that starts now, and ends.
+    fn request(app: &mut App) -> Request {
+        app.handle(Command::Review);
+        app.pick(Pick::Choose);
+        let request = app.take_review_request().unwrap();
+        review(app, Vec::new());
+        request
+    }
+
+    // A repository without a file asks nothing.
+    let asked = request(&mut app);
+    assert_eq!(asked.instructions.as_deref(), Some("We target Rust 1.85."));
+    assert_eq!(asked.repo_instructions, None);
+
+    // Its file is read when the review starts. While the file is among
+    // the changes, the reviewer is to know.
+    temp.write(".orbital.toml", "[review]\ninstructions = \"Leave gen/ out.\"\n");
+    app.reload();
+    let asked = request(&mut app).repo_instructions.unwrap();
+    assert_eq!(asked, RepoInstructions { text: "Leave gen/ out.".to_string(), changed: true });
+    temp.commit_all("ask something of reviews");
+    temp.write("a.txt", "a\nyet more a\n");
+    app.reload();
+    press(&mut app, &[Command::CycleBase]);
+    assert!(app.base_label.starts_with("since the last commit"), "{}", app.base_label);
+    let asked = request(&mut app).repo_instructions.unwrap();
+    assert_eq!(asked, RepoInstructions { text: "Leave gen/ out.".to_string(), changed: false });
+
+    // A file with a mistake in it asks nothing, and the review starts.
+    temp.write(".orbital.toml", "[review]\ninstructions = \"Leave gen/ out.\"\nreviewer = \"codex\"\n");
+    app.handle(Command::Review);
+    app.pick(Pick::Choose);
+    assert_eq!(
+        notice(&app),
+        "Reviewing without the instructions in .orbital.toml: it can set review.instructions, and the rest is for \
+         your own config file."
+    );
+    assert_eq!(app.take_review_request().unwrap().repo_instructions, None);
 }

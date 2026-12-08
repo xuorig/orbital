@@ -53,8 +53,9 @@ orbital update → 0.2.0
 installed. Run `rex config reload` after, in case the action changed. A pane that
 is open keeps the version it started with.
 
-To stop Orbital asking, bind the action with `update_check = false`, or set
-`ORBITAL_NO_UPDATE_CHECK=1` where Orbital runs:
+To stop Orbital asking, set `update_check = false` in [your settings](#settings).
+Binding the action with `update_check = false` does the same for that key, and so
+does `ORBITAL_NO_UPDATE_CHECK=1` where Orbital runs:
 
 ```lua
 rex.bind("ctrl+a>o", "orbital", { update_check = false })
@@ -146,6 +147,8 @@ Claude Code is offered by the names it takes its latest ones by. An Antigravity 
 has its effort in its name, so there is none to pick apart from it. A reviewer on
 `default model`, or with no effort beside it, runs as your own settings for that agent
 say. What you pick is kept for the repository, with the reviewer you picked last.
+[Your settings](#settings) can say which reviewer, model and effort a repository
+starts with, and what every review is to look at.
 
 The reviewer is shown about 100 kB of changes at most. Past that, lock files are the
 first to be left out, and the files left out are named for the reviewer to read
@@ -208,6 +211,62 @@ the index kept in the system's temporary directory. The real index isn't touched
 This stores the contents of changed files in the repository's objects, as `git add`
 would. Untracked files larger than 1 MiB are listed but left out.
 
+## Settings
+
+Orbital reads your settings from `~/.config/orbital/config.toml`, or from
+`orbital/config.toml` under `XDG_CONFIG_HOME` when that is set. There needn't be a
+file, and a file needn't have every key:
+
+```toml
+# Don't ask GitHub for newer releases.
+update_check = false
+
+[review]
+# The agent that R starts on, by its program: claude, codex or agy.
+reviewer = "codex"
+# What every reviewer is told, on top of what Orbital asks of it.
+instructions = """
+We target Rust 1.85, so don't report syntax that it takes.
+Look hardest at error handling.
+"""
+
+# The model and the effort an agent reviews with, as the picker would set them.
+[reviewers.claude]
+model = "opus"
+effort = "high"
+
+[reviewers.codex]
+effort = "medium"
+```
+
+The reviewer, the models and the efforts are where a repository starts. What you
+pick with `R` in a repository is kept there and comes first, and so does the
+reviewer you picked last. A model is written as the agent's program takes it, and
+isn't checked against the ones the agent lists.
+
+The file is read when Orbital starts. If it has a mistake in it, such as a key that
+Orbital doesn't know, none of it is used, the line at the bottom of the pane says
+what the mistake is, and Orbital doesn't ask GitHub for releases either.
+
+### A repository's instructions
+
+A repository can have instructions of its own for reviewers, in `.orbital.toml` at
+its root, for everyone who works on it to share:
+
+```toml
+[review]
+instructions = """
+Files under gen/ are generated: leave them out.
+Every new public function needs a test.
+"""
+```
+
+A reviewer is given them after yours. The file is read each time a review starts,
+and instructions are all it can set: which agent reviews, and with what, is yours to
+say. When the file is itself among the changes on screen, the reviewer is told that
+the agent it is reviewing may have written the instructions, and not to go by them
+where they would have it report less.
+
 ## Develop
 
 To try a build without installing it, run the action from a Rex terminal and point
@@ -223,6 +282,7 @@ The code is a Cargo workspace:
 - `src/git` reads the changes by running `git`. It knows nothing about the terminal.
 - `src/review.rs` holds the comments and words the message sent to the agent.
 - `src/saved.rs` keeps the review on disk between runs.
+- `src/config.rs` reads your settings, and a repository's instructions.
 - `src/ui` draws, and decides nothing.
 - `src/app.rs` holds the state, `src/app/rows.rs` lays out the rows of a screen,
   `src/app/place.rs` keeps the cursor and the comments on their lines as rows

@@ -13,12 +13,13 @@ use std::time::Instant;
 use anyhow::{Context, Result, bail};
 
 use crate::agent::Agent;
+use crate::config::{self, Config};
 use crate::cursor::Cursor;
 use crate::git::{FileChange, FileDiff, Repo};
 use crate::keys::{Command, Edit, Motion, Pick};
 use crate::providers::{Activity, Model, ModelChoice, Reviewer};
 use crate::review::{Anchor, Comment, Review, comment_count, location};
-use crate::reviewer::{self, Outcome, Request};
+use crate::reviewer::{self, Outcome, RepoInstructions, Request};
 use crate::saved::{Saved, Store};
 use crate::summary;
 
@@ -62,7 +63,8 @@ pub struct App {
     /// its program has said. Asking takes longer than finding them does.
     models: HashMap<&'static str, Vec<Model>>,
     /// The model that each reviewer reviews with and the effort it puts
-    /// in, by its program, where one was picked.
+    /// in, by its program, where one was picked in this repository. One
+    /// that wasn't reviews as the user's settings say.
     choices: BTreeMap<String, ModelChoice>,
     /// The files whose changes the reviewer of the review under way was
     /// given.
@@ -110,6 +112,8 @@ pub struct App {
     shown_tree: Option<String>,
     /// Where the review is kept between runs.
     store: Option<Store>,
+    /// The user's settings.
+    config: Config,
 }
 
 /// What the changes can be compared with.
@@ -195,7 +199,7 @@ pub enum Notice {
 }
 
 impl App {
-    pub fn new(dir: PathBuf, agent: Option<Agent>) -> Self {
+    pub fn new(dir: PathBuf, agent: Option<Agent>, config: Config) -> Self {
         let mut app = Self {
             dir,
             repo: None,
@@ -230,6 +234,7 @@ impl App {
             reviewed_tree: None,
             shown_tree: None,
             store: None,
+            config,
         };
         app.reload();
         app
@@ -381,7 +386,7 @@ impl App {
     pub fn picker(&self) -> Option<(Vec<Offered<'_>>, usize)> {
         let (reviewers, selected) = (self.reviewers.as_deref()?, self.picking?);
         let offered = reviewers.iter().map(|reviewer| {
-            let picked = self.choices.get(reviewer.program);
+            let picked = self.choice(reviewer.program);
             let id = picked.and_then(|picked| picked.model.as_deref());
             let models = self.models.get(reviewer.program).map(Vec::as_slice).unwrap_or_default();
             // A model that the reviewer doesn't list is named by what its
@@ -436,10 +441,10 @@ impl App {
             return;
         };
         let (name, program) = (reviewer.name, reviewer.program);
-        let before = self.choices.get(program).cloned();
+        let before = self.choice(program).cloned();
         self.turn(index, |choice, models| choice.turn_effort(models, back));
         // There was no other effort to go to.
-        if self.choices.get(program) == before.as_ref() {
+        if self.choice(program) == before.as_ref() {
             match self.models.contains_key(program) {
                 true => self.info(format!("{name} has no effort to pick apart from its model.")),
                 false => self.info(format!("Still asking {name} which models it has. Press e again in a moment.")),
@@ -455,12 +460,21 @@ impl App {
         };
         let program = reviewer.program;
         let models = self.models.get(program).map(Vec::as_slice).unwrap_or_default();
-        let mut choice = self.choices.remove(program).unwrap_or_default();
+        let settled = self.config.models.get(program).cloned().unwrap_or_default();
+        let mut choice = self.choices.remove(program).unwrap_or_else(|| settled.clone());
         turn(&mut choice, models);
-        // One that leaves both to the agent is no choice to keep.
-        if choice != ModelChoice::default() {
+        // One that is what the user's settings say anyway, or that leaves
+        // both to the agent when they say nothing, is no choice to keep.
+        if choice != settled {
             self.choices.insert(program.to_string(), choice);
         }
+    }
+
+    /// What the reviewer with this program reviews with: what was picked
+    /// for it in this repository, or else what the user's settings say.
+    /// None when both leave it to the agent.
+    fn choice(&self, program: &str) -> Option<&ModelChoice> {
+        self.choices.get(program).or_else(|| self.config.models.get(program))
     }
 
     /// Takes in a review that has finished: its findings become the
@@ -1047,11 +1061,12 @@ impl App {
         }
     }
 
-    /// The reviewer that the picker starts on: the one picked last time.
-    /// Failing that, the first that isn't the agent that made the changes,
-    /// since another agent has other blind spots.
+    /// The reviewer that the picker starts on: the one picked last time,
+    /// or else the one that the user's settings name. Failing that, the
+    /// first that isn't the agent that made the changes, since another
+    /// agent has other blind spots.
     fn offered_reviewer(&self, reviewers: &[Reviewer]) -> usize {
-        let last = self.last_reviewer.as_deref();
+        let last = self.last_reviewer.as_deref().or(self.config.reviewer.as_deref());
         let author = self.agent.as_ref().and_then(|agent| agent.program());
         let picked_last = reviewers.iter().position(|reviewer| Some(reviewer.program) == last);
         let another = || reviewers.iter().position(|reviewer| Some(reviewer.program) != author);
@@ -1072,8 +1087,9 @@ impl App {
         match self.ask_for_summary() {
             Ok(agent) => self.reviewing = Some(Reviewing::Summary { agent, since: Instant::now() }),
             Err(err) => {
-                self.start_reviewer(None);
                 self.info(format!("Reviewing without a summary of the work: {err:#}."));
+                // What goes wrong with starting is said in place of that.
+                self.start_reviewer(None);
             }
         }
     }
@@ -1093,7 +1109,8 @@ impl App {
 
     /// Readies what the reviewer is given, for the main loop to take: the
     /// changes on screen, the agent's `summary` of its work if there is
-    /// one, and the comments written so far.
+    /// one, the comments written so far, and what the user and the
+    /// repository ask of a review.
     fn start_reviewer(&mut self, summary: Option<String>) {
         if self.files.is_empty() {
             self.reviewing = None;
@@ -1104,7 +1121,8 @@ impl App {
             return self.error("No reviewer was picked. Press R to pick one.");
         };
         let name = reviewer.name;
-        let with = self.choices.get(reviewer.program).cloned().unwrap_or_default();
+        let with = self.choice(reviewer.program).cloned().unwrap_or_default();
+        let repo_instructions = self.repo_instructions();
         let root = self.repo.as_ref().map_or(self.dir.as_path(), |repo| repo.root());
         let files = self.files.iter().map(|file| (&file.change, &file.diff));
         let comments = self.review.iter();
@@ -1117,9 +1135,27 @@ impl App {
             changes: reviewer::changes(files),
             summary,
             comments: comments.collect(),
+            instructions: self.config.instructions.clone(),
+            repo_instructions,
         });
         self.reviewing = Some(Reviewing::Reviewer { name, since: Instant::now(), doing: None });
         self.last_review = None;
+    }
+
+    /// What the repository asks of its reviews, as its file says now: the
+    /// file is in the work tree, and changes as the rest of it does. A file
+    /// with a mistake in it asks nothing, and the mistake is said.
+    fn repo_instructions(&mut self) -> Option<RepoInstructions> {
+        let asked = config::repo_instructions(self.repo.as_ref()?.root());
+        let text = match asked {
+            Ok(text) => text?,
+            Err(err) => {
+                self.error(format!("Reviewing without the instructions in {}: {err:#}.", config::REPO_FILE));
+                return None;
+            }
+        };
+        let changed = self.files.iter().any(|file| file.path() == config::REPO_FILE);
+        Some(RepoInstructions { text, changed })
     }
 
     /// Sends the review to the agent as a message. The comments are done

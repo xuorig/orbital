@@ -11,14 +11,16 @@
 //!
 //! `agent` is the connection to the agent's pane in Rex, `watch` notices
 //! when files change on disk, `saved` keeps the review between runs,
-//! `update` finds and installs newer releases, and `providers` lists the
-//! agents Orbital knows and finds the installed ones. `reviewer` has one of
-//! them review the changes, and `summary` is how the agent that made the
-//! changes tells the reviewer what they are for.
+//! `config` reads what the user has set and what a repository asks of its
+//! reviews, `update` finds and installs newer releases, and `providers`
+//! lists the agents Orbital knows and finds the installed ones. `reviewer`
+//! has one of them review the changes, and `summary` is how the agent that
+//! made the changes tells the reviewer what they are for.
 
 mod agent;
 mod app;
 mod cache;
+mod config;
 mod cursor;
 mod git;
 mod keys;
@@ -44,6 +46,7 @@ use ratatui::crossterm::event::{self, Event, KeyEvent, KeyEventKind};
 
 use agent::Agent;
 use app::App;
+use config::Config;
 use keys::Keymap;
 use watch::Watch;
 
@@ -62,7 +65,8 @@ struct Cli {
     #[arg(long, env = "ORBITAL_AGENT_BLOCK")]
     agent_block: Option<String>,
 
-    /// Don't ask GitHub, once a day, whether there is a newer release.
+    /// Don't ask GitHub, once a day, whether there is a newer release,
+    /// whatever the config file says.
     #[arg(long, env = "ORBITAL_NO_UPDATE_CHECK", value_parser = FalseyValueParser::new())]
     no_update_check: bool,
 
@@ -114,9 +118,19 @@ fn main() -> Result<()> {
         None => {}
     }
     let agent = cli.agent_block.map(Agent::connect);
-    let mut app = App::new(std::env::current_dir()?, agent);
+    let (config, mistake) = match config::user() {
+        Ok(config) => (config, None),
+        Err(mistake) => (Config::default(), Some(mistake)),
+    };
+    // A file that can't be gone by may have said not to ask.
+    let check_for_update = !cli.no_update_check && config.update_check && mistake.is_none();
+    let mut app = App::new(std::env::current_dir()?, agent, config);
+    if let Some(mistake) = mistake {
+        // The mistake comes early, since a narrow pane cuts the line short.
+        app.error(format!("config.toml isn't used: {mistake:#}."));
+    }
 
-    ratatui::run(|terminal| run(terminal, &mut app, !cli.no_update_check))
+    ratatui::run(|terminal| run(terminal, &mut app, check_for_update))
 }
 
 /// Prints each agent Orbital knows on a line: its name, its program, where
