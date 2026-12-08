@@ -1,0 +1,490 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Orbital: a review pane for the Rex terminal</title>
+<meta name="description" content="Orbital opens beside your AI agent in the Rex terminal, shows what the agent has changed, lets you comment on lines of the diff, and sends those comments back to the agent.">
+<meta name="color-scheme" content="dark">
+<meta property="og:title" content="Orbital">
+<meta property="og:description" content="A review pane for the Rex terminal. Comment on your agent's diff, and send the comments back to it.">
+<meta property="og:type" content="website">
+<meta property="og:url" content="https://xuorig.github.io/orbital/">
+<meta property="og:image" content="https://xuorig.github.io/orbital/screenshots/5-pair-review.png">
+<meta name="twitter:card" content="summary_large_image">
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='7' fill='%2314151f'/%3E%3Ccircle cx='16' cy='16' r='9' fill='none' stroke='%237f86a8' stroke-width='2'/%3E%3Ccircle cx='16' cy='16' r='3' fill='%23c8cee8'/%3E%3Ccircle cx='25' cy='16' r='3.2' fill='%23e0af68'/%3E%3C/svg%3E">
+<style>
+  :root {
+    --bg: #14151f;
+    --panel: #1b1c29;
+    --line: #2b2d42;
+    --fg: #c8cee8;
+    --strong: #eceefa;
+    --dim: #8a91b4;
+    --cyan: #7dcfff;
+    --green: #9ece6a;
+    --red: #f7768e;
+    --yellow: #e0af68;
+    --magenta: #bb9af7;
+    --sans: -apple-system, BlinkMacSystemFont, "Segoe UI", "Inter", Roboto, "Helvetica Neue", Arial, sans-serif;
+    --mono: ui-monospace, "JetBrains Mono", "SF Mono", Menlo, Consolas, "Liberation Mono", monospace;
+    --text: 44rem;
+    --wide: 70rem;
+  }
+
+  * { box-sizing: border-box; }
+
+  html {
+    color-scheme: dark;
+    scroll-behavior: smooth;
+    scroll-padding-top: 4.5rem;
+    -webkit-text-size-adjust: 100%;
+  }
+
+  body {
+    margin: 0;
+    background: var(--bg);
+    color: var(--fg);
+    font: 1.0625rem/1.65 var(--sans);
+    -webkit-font-smoothing: antialiased;
+  }
+
+  a { color: var(--cyan); text-decoration-color: color-mix(in srgb, var(--cyan) 40%, transparent); text-underline-offset: 0.18em; }
+  a:hover { text-decoration-color: currentColor; }
+  :focus-visible { outline: 2px solid var(--cyan); outline-offset: 3px; border-radius: 3px; }
+
+  /* The bar at the top */
+
+  .top {
+    position: sticky;
+    top: 0;
+    z-index: 10;
+    background: color-mix(in srgb, var(--bg) 86%, transparent);
+    backdrop-filter: blur(10px);
+    -webkit-backdrop-filter: blur(10px);
+    border-bottom: 1px solid var(--line);
+  }
+  .top nav {
+    max-width: var(--wide);
+    margin: 0 auto;
+    padding: 0.7rem 1.5rem;
+    display: flex;
+    align-items: center;
+    gap: 0.25rem 1.4rem;
+    flex-wrap: wrap;
+    font-size: 0.95rem;
+  }
+  .mark {
+    display: inline-flex;
+    align-items: center;
+    gap: 0.55rem;
+    margin-right: auto;
+    font: 600 1.05rem var(--mono);
+    color: var(--strong);
+    text-decoration: none;
+  }
+  .mark svg { width: 1.35rem; height: 1.35rem; }
+  .top nav a:not(.mark) { color: var(--dim); text-decoration: none; }
+  .top nav a:not(.mark):hover { color: var(--strong); }
+
+  /* The opening */
+
+  .hero {
+    background:
+      radial-gradient(60rem 30rem at 15% -10%, rgba(74, 80, 150, 0.38), transparent 70%),
+      radial-gradient(50rem 28rem at 95% 30%, rgba(110, 62, 130, 0.30), transparent 70%);
+    padding: 4.5rem 1.5rem 0;
+  }
+  .hero-text { max-width: var(--text); margin: 0 auto; }
+  h1 {
+    margin: 0 0 1.1rem;
+    font-size: clamp(2.1rem, 5.2vw, 3.25rem);
+    line-height: 1.1;
+    letter-spacing: -0.025em;
+    color: var(--strong);
+    text-wrap: balance;
+  }
+  .lede { margin: 0 0 2rem; font-size: 1.2rem; color: var(--fg); max-width: 38rem; }
+
+  .install {
+    display: flex;
+    align-items: stretch;
+    background: #0f1018;
+    border: 1px solid var(--line);
+    border-radius: 10px;
+    overflow: hidden;
+  }
+  .install pre {
+    flex: 1;
+    margin: 0;
+    padding: 0.95rem 1.1rem;
+    border: 0;
+    border-radius: 0;
+    background: none;
+    white-space: nowrap;
+    overflow-x: auto;
+    scrollbar-width: thin;
+  }
+  .install pre::before { content: "$ "; color: var(--dim); }
+  .install button {
+    flex: none;
+    min-width: 4.6rem;
+    padding: 0 1rem;
+    border: 0;
+    border-left: 1px solid var(--line);
+    background: var(--panel);
+    color: var(--cyan);
+    font: 0.85rem var(--mono);
+    cursor: pointer;
+  }
+  .install button:hover { background: #232538; }
+  .after-install { margin: 0.9rem 0 0; font-size: 0.95rem; color: var(--dim); }
+
+  .hero figure { max-width: var(--wide); margin: 3.5rem auto 0; }
+
+  /* Sections */
+
+  main { padding: 0 1.5rem; }
+  section { max-width: var(--text); margin: 0 auto; padding-top: 4.5rem; }
+  section.wide { max-width: var(--wide); }
+  section.cont { padding-top: 0.5rem; }
+
+  h2 {
+    margin: 0 0 1rem;
+    font-size: 1.6rem;
+    line-height: 1.2;
+    letter-spacing: -0.015em;
+    color: var(--strong);
+  }
+  h2 { position: relative; }
+  h2::before { content: ""; position: absolute; left: -1rem; top: 0.12em; bottom: 0.12em; width: 4px; border-radius: 1px; background: var(--cyan); }
+  h3 { margin: 2.6rem 0 0.6rem; font-size: 1.15rem; color: var(--strong); }
+  p { margin: 0 0 1.1rem; }
+  ul, ol { margin: 0 0 1.1rem; padding-left: 1.4rem; }
+  li { margin-bottom: 0.5rem; }
+  li::marker { color: var(--dim); }
+  strong { color: var(--strong); font-weight: 600; }
+
+  code, kbd, pre { font-family: var(--mono); }
+  code { font-size: 0.88em; color: var(--strong); background: var(--panel); border: 1px solid var(--line); border-radius: 5px; padding: 0.08em 0.35em; }
+  kbd {
+    display: inline-block;
+    font-size: 0.85em;
+    line-height: 1.35;
+    color: var(--cyan);
+    background: var(--panel);
+    border: 1px solid var(--line);
+    border-bottom-width: 2px;
+    border-radius: 5px;
+    padding: 0.05em 0.45em;
+    white-space: nowrap;
+  }
+  pre {
+    margin: 0 0 1.3rem;
+    padding: 1rem 1.1rem;
+    background: #0f1018;
+    border: 1px solid var(--line);
+    border-radius: 10px;
+    overflow-x: auto;
+    font-size: 0.875rem;
+    line-height: 1.6;
+    color: var(--fg);
+    tab-size: 2;
+  }
+  pre code { font-size: inherit; color: inherit; background: none; border: 0; padding: 0; }
+  pre .c { color: var(--dim); }
+  pre .s { color: var(--green); }
+
+  figure { margin: 2.2rem 0; }
+  figure a { display: block; border-radius: 12px; }
+  figure img {
+    display: block;
+    width: 100%;
+    height: auto;
+    border-radius: 12px;
+    border: 1px solid var(--line);
+    background: var(--panel);
+  }
+  figure.narrow { max-width: 40rem; margin-left: auto; margin-right: auto; }
+  figcaption { margin-top: 0.8rem; font-size: 0.92rem; color: var(--dim); text-align: center; }
+
+  /* The three steps under the opening */
+
+  .steps {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(15rem, 1fr));
+    gap: 1rem;
+    margin: 0;
+    padding: 0;
+    list-style: none;
+  }
+  .steps li {
+    margin: 0;
+    padding: 1.3rem 1.4rem 1.4rem;
+    background: var(--panel);
+    border: 1px solid var(--line);
+    border-radius: 12px;
+  }
+  .steps h3 { margin: 0.9rem 0 0.4rem; font-size: 1.08rem; }
+  .steps p { margin: 0; font-size: 0.98rem; }
+  .steps kbd { font-size: 0.95rem; padding: 0.15em 0.6em; }
+  .steps .send kbd { color: var(--yellow); }
+
+  /* The keys */
+
+  .keys { width: 100%; border-collapse: collapse; margin: 1.5rem 0 1.3rem; font-size: 0.98rem; }
+  .keys th { text-align: left; font-weight: 600; color: var(--dim); font-size: 0.85rem; letter-spacing: 0.04em; text-transform: uppercase; }
+  .keys th, .keys td { padding: 0.5rem 0.8rem 0.5rem 0; border-bottom: 1px solid var(--line); vertical-align: baseline; }
+  .keys td:first-child { white-space: nowrap; width: 11rem; }
+  .keys .or { color: var(--dim); font-size: 0.85em; padding: 0 0.15em; }
+
+  .bases { list-style: none; padding: 0; }
+  .bases li { padding: 0.9rem 0 0.9rem 1.1rem; margin: 0; border-left: 2px solid var(--line); }
+  .bases li + li { margin-top: 0.4rem; }
+  .bases strong { font-family: var(--mono); font-size: 0.95em; }
+
+  .suggest { color: var(--magenta); }
+  .comment { color: var(--yellow); }
+
+  footer {
+    max-width: var(--text);
+    margin: 5.5rem auto 0;
+    padding: 2rem 1.5rem 3.5rem;
+    border-top: 1px solid var(--line);
+    color: var(--dim);
+    font-size: 0.95rem;
+  }
+  footer p { margin: 0 0 0.5rem; }
+
+  @media (max-width: 40rem) {
+    body { font-size: 1rem; }
+    .hero { padding-top: 3rem; }
+    .top nav a.opt { display: none; }
+    .keys td:first-child { width: auto; white-space: normal; }
+    section { padding-top: 3.5rem; }
+    section.cont { padding-top: 0.5rem; }
+  }
+
+  @media (prefers-reduced-motion: reduce) {
+    html { scroll-behavior: auto; }
+  }
+</style>
+</head>
+<body>
+
+<header class="top">
+  <nav aria-label="Sections">
+    <a class="mark" href="#top">
+      <svg viewBox="0 0 32 32" aria-hidden="true">
+        <circle cx="16" cy="16" r="11" fill="none" stroke="#8a91b4" stroke-width="2"/>
+        <circle cx="16" cy="16" r="3.5" fill="#eceefa"/>
+        <circle cx="27" cy="16" r="3.6" fill="#e0af68"/>
+      </svg>
+      orbital
+    </a>
+    <a href="#install">Install</a>
+    <a href="#use">Use</a>
+    <a class="opt" href="#review">Second agent</a>
+    <a class="opt" href="#settings">Settings</a>
+    <a href="https://github.com/xuorig/orbital">GitHub</a>
+  </nav>
+</header>
+
+<div class="hero" id="top">
+  <div class="hero-text">
+    <h1>Review your agent's changes in the pane beside it.</h1>
+    <p class="lede">Orbital is a review pane for the <a href="https://www.superlogical.com/rex">Rex</a> terminal. It opens beside your AI agent, shows what the agent has changed, lets you comment on lines of the diff, and sends those comments back to the agent as a message.</p>
+
+    <div class="install">
+      <pre><code id="install-command">curl -fsSL https://raw.githubusercontent.com/xuorig/orbital/main/install.sh | sh</code></pre>
+      <button type="button" id="copy" aria-label="Copy the install command">copy</button>
+    </div>
+    <p class="after-install">Needs Rex and git, on macOS or Linux. Then <a href="#install">bind it to a key</a>. Orbital is an early prototype, used so far on macOS with Claude Code as the agent.</p>
+  </div>
+
+  <figure>
+    <a href="screenshots/5-pair-review.png"><img src="screenshots/5-pair-review.png" width="3428" height="1922" alt="A Rex window split in two: Claude Code on the left, summing up a change it made, and Orbital on the right, showing the changed files with three review comments under the lines they are about"></a>
+    <figcaption>Claude Code on the left, and Orbital beside it with the changes and three review comments.</figcaption>
+  </figure>
+</div>
+
+<main>
+
+<section class="wide" aria-label="How it goes">
+  <ol class="steps">
+    <li>
+      <kbd>ctrl+a</kbd> <kbd>o</kbd>
+      <h3>Open it beside the agent</h3>
+      <p>Orbital opens to the right of the agent's pane, in the agent's directory, and lists every file the agent has changed. The diffs update on their own as files change.</p>
+    </li>
+    <li>
+      <kbd>c</kbd>
+      <h3>Comment on lines</h3>
+      <p>Move through the diff with <kbd>j</kbd> and <kbd>k</kbd> and write a comment under any line. A comment moves with the line it is about.</p>
+    </li>
+    <li class="send">
+      <kbd>S</kbd>
+      <h3>Send the review</h3>
+      <p>Your comments are pasted into the agent's prompt and submitted, each with its file, its line number and the line it is about.</p>
+    </li>
+  </ol>
+</section>
+
+<section id="install">
+  <h2>Install</h2>
+  <p>You need Rex and git, on macOS or Linux.</p>
+<pre><code>curl -fsSL https://raw.githubusercontent.com/xuorig/orbital/main/install.sh | sh</code></pre>
+  <p>This puts <code>orbital</code> in <code>~/.local/bin</code>, and <code>orbital.lua</code> beside your Rex config. <code>ORBITAL_INSTALL_DIR</code> chooses another directory for the program, and <code>ORBITAL_VERSION</code> a release other than the latest, such as <code>v0.1.0</code>.</p>
+  <p>Then load the action from <code>~/.config/rex/init.lua</code>, bind it to a key, and run <code>rex config reload</code>:</p>
+<pre><code>require(<span class="s">"orbital"</span>)
+rex.bind(<span class="s">"ctrl+a>o"</span>, <span class="s">"orbital"</span>)</code></pre>
+
+  <h3>Build it yourself</h3>
+  <p>With a Rust toolchain, clone <a href="https://github.com/xuorig/orbital">the repository</a> and run:</p>
+<pre><code>cargo install --path .
+ln -s "$PWD/rex/orbital.lua" ~/.config/rex/orbital.lua</code></pre>
+
+  <h3>Updates</h3>
+  <p>Once a day, Orbital asks GitHub which release is the latest. When that one is newer than the one running, the header says so, and <code>orbital update</code> installs it. Run <code>rex config reload</code> after, in case the action changed. A pane that is open keeps the version it started with.</p>
+  <p>To stop Orbital asking, set <code>update_check = false</code> in <a href="#settings">your settings</a>, or set <code>ORBITAL_NO_UPDATE_CHECK=1</code> where Orbital runs.</p>
+</section>
+
+<section id="use">
+  <h2>Use</h2>
+  <p>Focus the pane your agent runs in and press the key. Orbital opens to its right, in the agent's directory, and lists every file the agent has changed: staged, unstaged and untracked, and committed since Orbital started.</p>
+  <p>A file with a small diff shows the diff right under its name, so a few small changes can be reviewed without leaving the page. A larger diff starts closed; <kbd>tab</kbd> opens it in place, and <kbd>enter</kbd> gives the file the whole screen.</p>
+
+  <table class="keys">
+    <thead>
+      <tr><th scope="col">Key</th><th scope="col">What it does</th></tr>
+    </thead>
+    <tbody>
+      <tr><td><kbd>j</kbd> <kbd>k</kbd></td><td>Move down / up</td></tr>
+      <tr><td><kbd>gg</kbd> <kbd>G</kbd></td><td>Go to the top / bottom</td></tr>
+      <tr><td><kbd>ctrl+d</kbd> <kbd>ctrl+u</kbd></td><td>Move half a page</td></tr>
+      <tr><td><kbd>]</kbd> <kbd>[</kbd></td><td>Go to the next / previous file</td></tr>
+      <tr><td><kbd>tab</kbd> <span class="or">or</span> <kbd>za</kbd></td><td>Open or close the file's diff on the main page</td></tr>
+      <tr><td><kbd>enter</kbd></td><td>Give the file the whole screen</td></tr>
+      <tr><td><kbd>c</kbd></td><td>Comment on the line, or edit its comment</td></tr>
+      <tr><td><kbd>x</kbd></td><td>Delete the line's comment</td></tr>
+      <tr><td><kbd>X</kbd></td><td>Delete every comment, or with none, dismiss every suggestion (press twice)</td></tr>
+      <tr><td><kbd>S</kbd></td><td>Send the review</td></tr>
+      <tr><td><kbd>R</kbd></td><td>Have another agent review the changes</td></tr>
+      <tr><td><kbd>n</kbd></td><td>Go to the next comment the reviewer suggests</td></tr>
+      <tr><td><kbd>a</kbd></td><td>Accept the suggestion on the line, as a comment</td></tr>
+      <tr><td><kbd>m</kbd></td><td>Mark the changes as reviewed, without sending anything</td></tr>
+      <tr><td><kbd>b</kbd></td><td>Compare with the next base</td></tr>
+      <tr><td><kbd>r</kbd></td><td>Read the changes again</td></tr>
+      <tr><td><kbd>q</kbd></td><td>Go back to the main page, or quit from it</td></tr>
+    </tbody>
+  </table>
+  <p>While you write a comment, <kbd>enter</kbd> saves it and <kbd>esc</kbd> cancels.</p>
+
+  <figure class="narrow">
+    <a href="screenshots/2-file.png"><img src="screenshots/2-file.png" width="2194" height="2260" loading="lazy" alt="One file given the whole screen, with a comment being written under a line"></a>
+    <figcaption>A file with the screen to itself, and a comment being written.</figcaption>
+  </figure>
+
+  <p>Comments you haven't sent are saved in <code>.git/orbital/review.json</code> and come back the next time Orbital opens in the repository. Keep one Orbital pane per checkout: two overwrite each other's saved comments.</p>
+</section>
+
+<section id="review">
+  <h2>A review by another agent</h2>
+  <p><kbd>R</kbd> has a second agent review the changes on screen, and suggest comments. It is there to find what is wrong with the change, and it starts with none of the first agent's reasons for thinking the change is right.</p>
+  <ol>
+    <li>Orbital asks your agent to sum up what it was asked to do. The agent answers by running <code>orbital summary</code>. <kbd>R</kbd> again starts the review without waiting for it.</li>
+    <li>The reviewer is given the summary, the changes and your comments so far, and what <a href="#settings">your settings</a> and the repository ask of a review. It can read the repository, and can't change files. A review takes a few minutes.</li>
+    <li>What it finds is shown under the lines it is about, as <span class="suggest">suggestions</span>. <kbd>n</kbd> goes from one to the next. On a suggestion, <kbd>a</kbd> accepts it as a <span class="comment">comment</span>, <kbd>c</kbd> accepts it and lets you edit it, and <kbd>x</kbd> dismisses it.</li>
+  </ol>
+  <p>Only comments are sent. <kbd>S</kbd> sends the suggestions you accepted with the comments you wrote, and drops the rest. Your own comments come first. The ones that began as suggestions follow, and the agent is told that they come from an adversarial review by a second agent, and to check each before acting on it.</p>
+
+  <h3>Which agent reviews</h3>
+  <p>Orbital can review with Claude Code's <code>claude</code>, with <a href="https://openai.com/codex">Codex</a>'s <code>codex</code> and with <a href="https://antigravity.google">Antigravity</a>'s <code>agy</code>. <kbd>R</kbd> asks which of the installed ones. It starts on the one you picked last, and the first time on one that isn't the agent that made the changes, since another agent has other blind spots.</p>
+  <p>Each reviewer is listed with the model it reviews with and the effort it puts in: <kbd>m</kbd> goes to its next model and <kbd>e</kbd> to the next effort that model takes. What you pick is kept for the repository. <code>orbital agents</code> lists the agents Orbital knows, where each is installed, and which can review.</p>
+</section>
+
+<section id="bases">
+  <h2>What the changes are compared with</h2>
+  <p>The header says what the changes are compared with, and <kbd>b</kbd> moves to the next of these bases:</p>
+  <ul class="bases">
+    <li><strong>since start</strong><br>The commit that was last when Orbital started. This is where Orbital begins, so that what the agent commits stays in view.</li>
+    <li><strong>since your last review</strong><br>The files as they were when you last sent a review or pressed <kbd>m</kbd>. Only what the agent did after that is shown.</li>
+    <li><strong>since main</strong><br>Where the branch left the main branch. Offered only on a branch with commits of its own.</li>
+    <li><strong>since the last commit</strong><br>What isn't committed yet.</li>
+  </ul>
+
+  <h3>Reviewed files</h3>
+  <p>Sending a review, or pressing <kbd>m</kbd>, marks every file on screen as reviewed and switches to <strong>since your last review</strong>. The page is empty until the agent changes something, and then shows only that.</p>
+</section>
+
+<section class="wide cont" aria-label="After a review is sent">
+  <figure>
+    <a href="screenshots/6-pair-sent.png"><img src="screenshots/6-pair-sent.png" width="3428" height="1922" loading="lazy" alt="Right after S: the review comments arrive in Claude Code's prompt, Claude makes its first fix, and Orbital shows only that fix, since the last review"></a>
+    <figcaption>After <kbd>S</kbd>: the comments arrive in Claude's prompt, and Orbital shows only what Claude changes in answer.</figcaption>
+  </figure>
+</section>
+
+<section class="cont" aria-label="Reviewed files on the other bases">
+  <p>The other bases still list every change. There, a reviewed file is dimmed, has a <code>✓</code> and its diff is closed. When the agent changes it again, it loses the mark, and its diff opens again unless it is long.</p>
+  <figure class="narrow">
+    <a href="screenshots/4-reviewed.png"><img src="screenshots/4-reviewed.png" width="2194" height="2016" loading="lazy" alt="Every change since start: the README, unchanged since the review, is dimmed and closed with a check mark, and the files the agent changed again are open"></a>
+    <figcaption>Since start, the README is reviewed and closed; the files the agent changed again are open.</figcaption>
+  </figure>
+</section>
+
+<section id="settings">
+  <h2>Settings</h2>
+  <p>Orbital reads your settings from <code>~/.config/orbital/config.toml</code>, or from <code>orbital/config.toml</code> under <code>XDG_CONFIG_HOME</code> when that is set. There needn't be a file, and a file needn't have every key:</p>
+<pre><code><span class="c"># Don't ask GitHub for newer releases.</span>
+update_check = false
+
+[review]
+<span class="c"># The agent that R starts on, by its program: claude, codex or agy.</span>
+reviewer = <span class="s">"codex"</span>
+<span class="c"># What every reviewer is told, on top of what Orbital asks of it.</span>
+instructions = <span class="s">"""
+We target Rust 1.85, so don't report syntax that it takes.
+Look hardest at error handling.
+"""</span>
+
+<span class="c"># The model and the effort an agent reviews with, as the picker would set them.</span>
+[reviewers.claude]
+model = <span class="s">"opus"</span>
+effort = <span class="s">"high"</span>
+
+[reviewers.codex]
+effort = <span class="s">"medium"</span></code></pre>
+  <p>The reviewer, the models and the efforts are where a repository starts. What you pick with <kbd>R</kbd> in a repository is kept there and comes first.</p>
+
+  <h3>A repository's instructions</h3>
+  <p>A repository can have instructions of its own for reviewers, in <code>.orbital.toml</code> at its root, for everyone who works on it to share:</p>
+<pre><code>[review]
+instructions = <span class="s">"""
+Files under gen/ are generated: leave them out.
+Every new public function needs a test.
+"""</span></code></pre>
+  <p>A reviewer is given them after yours. Instructions are all the file can set: which agent reviews, and with what, is yours to say.</p>
+</section>
+
+</main>
+
+<footer>
+  <p>The <a href="https://github.com/xuorig/orbital#readme">README</a> has the rest: the limits of a review, how Orbital reads the changes, and how the code is laid out.</p>
+  <p><a href="https://github.com/xuorig/orbital">Source on GitHub</a> · <a href="https://github.com/xuorig/orbital/releases">Releases</a></p>
+</footer>
+
+<script>
+  (function () {
+    var button = document.getElementById("copy");
+    var command = document.getElementById("install-command").textContent;
+    if (!navigator.clipboard) { button.hidden = true; return; }
+    button.addEventListener("click", function () {
+      navigator.clipboard.writeText(command).then(function () {
+        button.textContent = "copied";
+        setTimeout(function () { button.textContent = "copy"; }, 1500);
+      });
+    });
+  })();
+</script>
+</body>
+</html>
