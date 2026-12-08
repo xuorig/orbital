@@ -3,7 +3,6 @@
 //!
 //! Which agents can review, and how each is run, is for `providers` to say.
 
-use std::env;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
@@ -16,7 +15,7 @@ use anyhow::{Context, Result, bail};
 use serde::Deserialize;
 
 use crate::git::{FileChange, FileDiff, LineKind, Status, Unshown};
-use crate::providers::{Activity, Reviewer};
+use crate::providers::{Activity, ModelChoice, Reviewer};
 use crate::review::{Anchor, Side};
 
 /// How long a reviewer gets. One that is still at it after this is stopped.
@@ -46,6 +45,9 @@ const SCHEMA: &str = r#"{"type":"object","properties":{"findings":{"type":"array
 pub struct Request {
     /// The agent that is to review.
     pub reviewer: Reviewer,
+    /// The model it reviews with and the effort it puts in, where one was
+    /// picked.
+    pub with: ModelChoice,
     /// The work tree, which the reviewer runs in and can read.
     pub root: PathBuf,
     /// The changes to each file, as [`changes`] writes them.
@@ -99,19 +101,15 @@ fn review_within(
     limit: Duration,
     mut doing: impl FnMut(Activity) + Send + 'static,
 ) -> Result<Outcome> {
-    let Reviewer { name, path, recipe, dirs, .. } = &request.reviewer;
-    // However its program is run, that is in the work tree, with nothing
-    // to read, and with the reviewer's directories to find programs in.
+    let Reviewer { name, recipe, .. } = &request.reviewer;
+    // However its program is run, that is in the work tree.
     let program = || {
-        let mut command = Command::new(path);
-        command.current_dir(&request.root).stdin(Stdio::null());
-        if let Ok(path) = env::join_paths(dirs) {
-            command.env("PATH", path);
-        }
+        let mut command = request.reviewer.command();
+        command.current_dir(&request.root);
         command
     };
-    let command =
-        (recipe.command)(&program, &prompt(request), SCHEMA).with_context(|| format!("{name} could not review"))?;
+    let command = (recipe.command)(&program, &prompt(request), SCHEMA, &request.with)
+        .with_context(|| format!("{name} could not review"))?;
     // The reviewer may name the work tree by the path it was started in,
     // or by the one that path leads to.
     let roots: Vec<PathBuf> = [Some(request.root.clone()), request.root.canonicalize().ok()].into_iter().flatten().collect();
@@ -445,6 +443,8 @@ fn parse(answer: &str) -> Result<Vec<Finding>> {
 mod tests {
     use std::sync::mpsc::channel;
 
+    use std::env;
+
     use anyhow::ensure;
 
     use super::*;
@@ -459,13 +459,15 @@ mod tests {
 
     fn request(changes: &str) -> Request {
         let reviewer = shell(Recipe {
-            command: |program, _, _| Ok(program()),
+            command: |program, _, _, _| Ok(program()),
+            models: |_| Vec::new(),
             runs_commands: false,
             activity: |_| None,
             answer: |_, _| bail!("unused"),
         });
         let changes = vec![FileChanges { path: "a.rs".to_string(), text: changes.to_string() }];
-        Request { reviewer, root: env::temp_dir(), changes, summary: None, comments: Vec::new() }
+        let with = ModelChoice::default();
+        Request { reviewer, with, root: env::temp_dir(), changes, summary: None, comments: Vec::new() }
     }
 
     fn file(path: &str, text: &str) -> FileChanges {
@@ -617,15 +619,18 @@ mod tests {
     fn a_review_runs_the_recipe_in_the_work_tree() {
         // An agent that answers with one finding, on the line that names
         // the directory it runs in.
-        fn command(program: &dyn Fn() -> Command, prompt: &str, schema: &str) -> Result<Command> {
+        fn command(program: &dyn Fn() -> Command, prompt: &str, schema: &str, with: &ModelChoice) -> Result<Command> {
             assert!(prompt.contains("=== a.rs (modified)") && schema.contains("findings"));
             let mut command = program();
             let script = r#"echo reads "$PWD/src/a.rs"; echo reads "$PWD/src/a.rs"; echo reads /etc/hosts; echo thinks
-printf '{"findings":[{"path":"%s","line":1,"side":"new","quoted":"","comment":"%s"}]}' "$PWD" "$PATH""#;
-            command.args(["-c", script]);
+printf '{"findings":[{"path":"%s","line":1,"side":"new","quoted":"","comment":"%s with %s"}]}' "$PWD" "$PATH" "$1""#;
+            let (model, effort) = (with.model.as_deref().unwrap_or("any"), with.effort.as_deref().unwrap_or("any"));
+            command.args(["-c", script, "sh", &format!("{model} at {effort}")]);
             Ok(command)
         }
         let mut request = request("=== a.rs (modified)\n");
+        // The recipe is given the model and the effort that were picked.
+        request.with = ModelChoice { model: Some("large".to_string()), effort: None };
         // The lines before the answer say what the agent is doing.
         fn activity(line: &str) -> Option<Activity> {
             match line.split_once(' ') {
@@ -634,7 +639,8 @@ printf '{"findings":[{"path":"%s","line":1,"side":"new","quoted":"","comment":"%
             }
         }
         let answer = |stdout: &str, _: &str| Ok(stdout.lines().last().unwrap_or_default().to_string());
-        request.reviewer = shell(Recipe { command, runs_commands: false, activity, answer });
+        let models = |_: &dyn Fn() -> Command| Vec::new();
+        request.reviewer = shell(Recipe { command, models, runs_commands: false, activity, answer });
 
         let (doing, done) = channel();
         let outcome = review(&request, move |activity| drop(doing.send(activity))).unwrap();
@@ -647,9 +653,10 @@ printf '{"findings":[{"path":"%s","line":1,"side":"new","quoted":"","comment":"%
         let [finding] = outcome.findings.as_slice() else { panic!("expected one finding") };
         // The temporary directory may be reached through a link.
         assert_eq!(Path::new(&finding.path).canonicalize().unwrap(), env::temp_dir().canonicalize().unwrap());
-        assert_eq!(finding.text, "/one:/two");
+        assert_eq!(finding.text, "/one:/two with large at any");
 
-        request.reviewer = shell(Recipe { command, runs_commands: false, activity, answer: |_, _| bail!("no answer") });
+        let answer = |_: &str, _: &str| bail!("no answer");
+        request.reviewer = shell(Recipe { command, models, runs_commands: false, activity, answer });
         assert_eq!(review(&request, |_| {}).unwrap_err().to_string(), "no answer");
     }
 
@@ -657,7 +664,7 @@ printf '{"findings":[{"path":"%s","line":1,"side":"new","quoted":"","comment":"%
     fn a_recipe_can_ask_its_program_something_first() {
         // An agent that is asked where it runs and what its PATH is, and
         // then run to answer with what it said.
-        fn command(program: &dyn Fn() -> Command, _: &str, _: &str) -> Result<Command> {
+        fn command(program: &dyn Fn() -> Command, _: &str, _: &str, _: &ModelChoice) -> Result<Command> {
             let asked = program().args(["-c", r#"printf '%s in %s' "$PATH" "$PWD""#]).output()?;
             let said = String::from_utf8_lossy(&asked.stdout).into_owned();
             ensure!(!said.contains("refuse"), "It refused to say");
@@ -666,8 +673,8 @@ printf '{"findings":[{"path":"%s","line":1,"side":"new","quoted":"","comment":"%
             Ok(command)
         }
         let mut request = request("");
-        let answer = |stdout: &str, _: &str| Ok(stdout.to_string());
-        request.reviewer = shell(Recipe { command, runs_commands: false, activity: |_| None, answer });
+        let (models, answer) = (|_: &dyn Fn() -> Command| Vec::new(), |stdout: &str, _: &str| Ok(stdout.to_string()));
+        request.reviewer = shell(Recipe { command, models, runs_commands: false, activity: |_| None, answer });
 
         let outcome = review(&request, |_| {}).unwrap();
         let [finding] = outcome.findings.as_slice() else { panic!("expected one finding") };
@@ -683,15 +690,15 @@ printf '{"findings":[{"path":"%s","line":1,"side":"new","quoted":"","comment":"%
 
     #[test]
     fn a_reviewer_that_takes_too_long_is_stopped() {
-        fn command(program: &dyn Fn() -> Command, _: &str, _: &str) -> Result<Command> {
+        fn command(program: &dyn Fn() -> Command, _: &str, _: &str, _: &ModelChoice) -> Result<Command> {
             let mut command = program();
             // By its full path: the PATH is the reviewer's directories.
             command.args(["-c", "exec /bin/sleep 30"]);
             Ok(command)
         }
         let mut request = request("");
-        let answer = |stdout: &str, _: &str| Ok(stdout.to_string());
-        request.reviewer = shell(Recipe { command, runs_commands: false, activity: |_| None, answer });
+        let (models, answer) = (|_: &dyn Fn() -> Command| Vec::new(), |stdout: &str, _: &str| Ok(stdout.to_string()));
+        request.reviewer = shell(Recipe { command, models, runs_commands: false, activity: |_| None, answer });
 
         let started = Instant::now();
         let error = review_within(&request, Duration::from_millis(300), |_| {}).unwrap_err();

@@ -8,15 +8,29 @@ use anyhow::{Result, bail};
 use serde::Deserialize;
 use serde_json::Value;
 
-use super::{Activity, Recipe};
+use super::{Activity, Model, ModelChoice, Recipe};
 
-pub const RECIPE: Recipe = Recipe { command, runs_commands: false, activity, answer };
+pub const RECIPE: Recipe = Recipe { command, models, runs_commands: false, activity, answer };
 
 /// The only tools the reviewer has. None of them changes a file or runs a
 /// command, so there is nothing for it to be refused.
 const TOOLS: &str = "Read,Grep,Glob";
 
-fn command(program: &dyn Fn() -> Command, prompt: &str, schema: &str) -> Result<Command> {
+/// The names that claude takes its latest models by, the most able first.
+/// claude has no command that lists its models, and these names outlast
+/// the models they stand for.
+const MODELS: [(&str, &str); 4] = [("fable", "Fable"), ("opus", "Opus"), ("sonnet", "Sonnet"), ("haiku", "Haiku")];
+
+/// The efforts that claude takes, whichever the model.
+const EFFORTS: [&str; 5] = ["low", "medium", "high", "xhigh", "max"];
+
+fn models(_program: &dyn Fn() -> Command) -> Vec<Model> {
+    let efforts = EFFORTS.map(str::to_string).to_vec();
+    let model = |(id, name): &(&str, &str)| Model { id: id.to_string(), name: name.to_string(), efforts: efforts.clone() };
+    MODELS.iter().map(model).collect()
+}
+
+fn command(program: &dyn Fn() -> Command, prompt: &str, schema: &str, with: &ModelChoice) -> Result<Command> {
     let mut command = program();
     command
         // The prompt comes first, where no flag that takes several values
@@ -30,6 +44,13 @@ fn command(program: &dyn Fn() -> Command, prompt: &str, schema: &str) -> Result<
         // The user's MCP servers have tools of their own, which could do
         // anything. And the review is no session to come back to.
         .args(["--strict-mcp-config", "--no-session-persistence"]);
+    // Without either, claude runs as the user's settings for it say.
+    if let Some(model) = &with.model {
+        command.args(["--model", model]);
+    }
+    if let Some(effort) = &with.effort {
+        command.args(["--effort", effort]);
+    }
     Ok(command)
 }
 
@@ -95,14 +116,33 @@ mod tests {
 
     #[test]
     fn the_reviewer_gets_only_tools_that_read() {
-        let command = command(&|| Command::new("/bin/claude"), "Review this.", "{}").unwrap();
-        let args: Vec<_> = command.get_args().map(|arg| arg.to_string_lossy().into_owned()).collect();
+        let args = |with: &ModelChoice| {
+            let command = command(&|| Command::new("/bin/claude"), "Review this.", "{}", with).unwrap();
+            command.get_args().map(|arg| arg.to_string_lossy().into_owned()).collect::<Vec<_>>()
+        };
+        let args = args(&ModelChoice::default());
         assert_eq!(&args[..2], ["--print", "Review this."]);
         let tools = args.iter().position(|arg| arg == "--tools").unwrap();
         assert_eq!(args[tools + 1], "Read,Grep,Glob");
         // A flag follows the tools, so that nothing else is taken for one.
         assert!(args[tools + 2].starts_with("--"));
         assert!(args.contains(&"--strict-mcp-config".to_string()));
+        // The model and the effort are left to claude.
+        assert!(!args.iter().any(|arg| arg == "--model" || arg == "--effort"));
+    }
+
+    #[test]
+    fn the_reviewer_runs_with_the_model_and_effort_picked() {
+        let with = ModelChoice { model: Some("opus".to_string()), effort: Some("xhigh".to_string()) };
+        let command = command(&|| Command::new("/bin/claude"), "Review this.", "{}", &with).unwrap();
+        let args: Vec<_> = command.get_args().map(|arg| arg.to_string_lossy().into_owned()).collect();
+        assert_eq!(&args[args.len() - 4..], ["--model", "opus", "--effort", "xhigh"]);
+
+        // Each model is offered with every effort.
+        let models = models(&|| Command::new("/bin/claude"));
+        let ids: Vec<&str> = models.iter().map(|model| model.id.as_str()).collect();
+        assert_eq!(ids, ["fable", "opus", "sonnet", "haiku"]);
+        assert!(models.iter().all(|model| model.efforts == EFFORTS));
     }
 
     #[test]

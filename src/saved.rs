@@ -2,6 +2,7 @@
 //! yet, the comments a reviewing agent suggested, and the snapshot of the
 //! work tree that was last reviewed.
 
+use std::collections::BTreeMap;
 use std::fs;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
@@ -9,6 +10,7 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 
+use crate::providers::ModelChoice;
 use crate::review::{Anchor, Comment, Review, Side};
 
 /// What is kept. Every field may be missing from the file.
@@ -24,6 +26,10 @@ pub struct Saved {
     /// The program of the agent that was last picked to review, such as
     /// `agy`.
     pub reviewer: Option<String>,
+    /// The model and the effort that each agent reviews with, by the
+    /// agent's program, where one was picked.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub models: BTreeMap<String, ModelChoice>,
 }
 
 #[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -48,12 +54,15 @@ pub enum SavedSide {
 }
 
 impl Saved {
-    pub fn new(review: &Review, suggestions: &Review, reviewed_tree: Option<&str>, reviewer: Option<&str>) -> Self {
+    /// What is kept of the comments, the suggestions and the snapshot
+    /// that was last reviewed. Which agent reviews, and with what, is for
+    /// the caller to add.
+    pub fn new(review: &Review, suggestions: &Review, reviewed_tree: Option<&str>) -> Self {
         Self {
             reviewed_tree: reviewed_tree.map(str::to_string),
             comments: saved_comments(review),
             suggestions: saved_comments(suggestions),
-            reviewer: reviewer.map(str::to_string),
+            ..Self::default()
         }
     }
 
@@ -174,11 +183,20 @@ mod tests {
         let text = "This can overflow.".into();
         suggestions.set("b.rs", Comment { anchor, quoted: "x".into(), text, from_review: true });
 
-        let saved = Saved::new(&review, &suggestions, Some("abc"), Some("agy"));
-        let read: Saved = serde_json::from_str(&saved.to_json()).unwrap();
+        let mut saved = Saved::new(&review, &suggestions, Some("abc"));
+        saved.reviewer = Some("agy".to_string());
+        let large = ModelChoice { model: Some("large".to_string()), effort: None };
+        let hard = ModelChoice { model: None, effort: Some("high".to_string()) };
+        saved.models = BTreeMap::from([("agy".to_string(), large), ("codex".to_string(), hard)]);
+        let json = saved.to_json();
+        // What wasn't picked isn't written.
+        assert!(!json.contains("null"), "{json}");
+        let read: Saved = serde_json::from_str(&json).unwrap();
         assert_eq!(read, saved);
         assert_eq!(read.reviewed_tree.as_deref(), Some("abc"));
         assert_eq!(read.reviewer.as_deref(), Some("agy"));
+        assert_eq!(read.models["agy"].model.as_deref(), Some("large"));
+        assert_eq!(read.models["codex"].effort.as_deref(), Some("high"));
         let back = read.review();
         assert_eq!(back.iter().collect::<Vec<_>>(), review.iter().collect::<Vec<_>>());
         let back = read.suggestions();
@@ -196,9 +214,9 @@ mod tests {
         assert_eq!(from_review(saved.suggestions()), [true]);
 
         // A comment of the user's is kept as it was before.
-        let again = Saved::new(&saved.review(), &Review::default(), None, None).to_json();
-        assert!(!again.contains("from_review"));
-        let accepted = Saved::new(&saved.suggestions(), &Review::default(), None, None);
+        let again = Saved::new(&saved.review(), &Review::default(), None).to_json();
+        assert!(!again.contains("from_review") && !again.contains("models"));
+        let accepted = Saved::new(&saved.suggestions(), &Review::default(), None);
         assert!(accepted.to_json().contains(r#""from_review": true"#));
         assert_eq!(from_review(accepted.review()), [true]);
     }

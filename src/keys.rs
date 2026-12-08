@@ -58,6 +58,12 @@ pub enum Pick {
     Number(usize),
     /// Take the selected reviewer.
     Choose,
+    /// Have the selected reviewer run with the next of its models.
+    NextModel,
+    PreviousModel,
+    /// Have the selected reviewer put in the next of its model's efforts.
+    NextEffort,
+    PreviousEffort,
     /// Don't review after all.
     Cancel,
 }
@@ -154,6 +160,10 @@ pub fn pick(key: KeyEvent) -> Option<Pick> {
         KeyCode::Enter => Pick::Choose,
         KeyCode::Esc | KeyCode::Char('q') => Pick::Cancel,
         KeyCode::Char(digit @ '1'..='9') => Pick::Number(digit as usize - '0' as usize),
+        KeyCode::Char('m') => Pick::NextModel,
+        KeyCode::Char('M') => Pick::PreviousModel,
+        KeyCode::Char('e') => Pick::NextEffort,
+        KeyCode::Char('E') => Pick::PreviousEffort,
         _ => return None,
     };
     Some(pick)
@@ -172,6 +182,12 @@ mod tests {
         assert_eq!(pick(plain(KeyCode::Char('0'))), None);
         assert_eq!(pick(plain(KeyCode::Enter)), Some(Pick::Choose));
         assert_eq!(pick(plain(KeyCode::Esc)), Some(Pick::Cancel));
+        // A letter goes on to the next model or effort, and its capital
+        // goes back.
+        assert_eq!(pick(plain(KeyCode::Char('m'))), Some(Pick::NextModel));
+        assert_eq!(pick(plain(KeyCode::Char('M'))), Some(Pick::PreviousModel));
+        assert_eq!(pick(plain(KeyCode::Char('e'))), Some(Pick::NextEffort));
+        assert_eq!(pick(plain(KeyCode::Char('E'))), Some(Pick::PreviousEffort));
         // Other keys do nothing, and don't reach the page behind.
         assert_eq!(pick(plain(KeyCode::Char('S'))), None);
     }

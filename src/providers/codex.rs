@@ -10,12 +10,12 @@ use anyhow::{Context, Result, bail, ensure};
 use serde::Deserialize;
 use serde_json::Value;
 
-use super::{Activity, Recipe};
+use super::{Activity, LISTING_TIMEOUT, Model, ModelChoice, Recipe, stdout_within};
 use crate::cache;
 
 /// codex has no tool that reads a file or searches: it runs commands for
 /// that, such as `sed` and `rg`.
-pub const RECIPE: Recipe = Recipe { command, runs_commands: true, activity, answer };
+pub const RECIPE: Recipe = Recipe { command, models, runs_commands: true, activity, answer };
 
 /// What codex prints first on standard error when its input is no
 /// terminal, which says nothing of how the run went.
@@ -26,15 +26,68 @@ const STDIN_NOTICE: &str = "Reading additional input from stdin";
 /// file of its own behind.
 const SCHEMA_FILE: &str = "codex-schema.json";
 
-fn command(program: &dyn Fn() -> Command, prompt: &str, schema: &str) -> Result<Command> {
+fn command(program: &dyn Fn() -> Command, prompt: &str, schema: &str, with: &ModelChoice) -> Result<Command> {
     let servers = mcp_servers(program())?;
     let schema_file = cache::dir().and_then(|dir| kept(&dir.join(SCHEMA_FILE), &strict(schema)));
-    Ok(review(program(), prompt, &servers, schema_file.as_deref()))
+    Ok(review(program(), prompt, &servers, schema_file.as_deref(), with))
+}
+
+/// The models that codex has, which it is asked for.
+fn models(program: &dyn Fn() -> Command) -> Vec<Model> {
+    let mut codex = program();
+    codex.args(["debug", "models"]);
+    stdout_within(codex, LISTING_TIMEOUT).map(|listed| listed_models(&listed)).unwrap_or_default()
+}
+
+/// What `codex debug models` prints: every model codex knows, with far
+/// more about each than is read here.
+#[derive(Deserialize)]
+struct Catalog {
+    models: Vec<Listed>,
+}
+
+#[derive(Deserialize)]
+struct Listed {
+    slug: String,
+    display_name: Option<String>,
+    /// `list` for a model that codex offers the user, and `hide` for one
+    /// it keeps for its own use.
+    visibility: Option<String>,
+    #[serde(default)]
+    supported_reasoning_levels: Vec<Level>,
+}
+
+#[derive(Deserialize)]
+struct Level {
+    effort: String,
+}
+
+/// The models in what `codex debug models` printed that codex offers the
+/// user, in its order, which starts with the one it would rather be run
+/// with. None when that is no catalog.
+fn listed_models(listed: &str) -> Vec<Model> {
+    let Ok(catalog) = serde_json::from_str::<Catalog>(listed) else {
+        return Vec::new();
+    };
+    let offered = catalog.models.into_iter().filter(|model| model.visibility.as_deref() == Some("list"));
+    let models = offered.map(|model| Model {
+        name: model.display_name.unwrap_or_else(|| model.slug.clone()),
+        id: model.slug,
+        efforts: model.supported_reasoning_levels.into_iter().map(|level| level.effort).collect(),
+    });
+    models.collect()
 }
 
 /// `codex`, given what makes it review: answer `prompt`, with none of the
-/// MCP `servers` it has, and to fit the schema in `schema_file`.
-fn review(mut codex: Command, prompt: &str, servers: &[String], schema_file: Option<&Path>) -> Command {
+/// MCP `servers` it has, to fit the schema in `schema_file`, and with the
+/// model and effort that `with` has.
+fn review(
+    mut codex: Command,
+    prompt: &str,
+    servers: &[String],
+    schema_file: Option<&Path>,
+    with: &ModelChoice,
+) -> Command {
     // One event a line as codex works. The last thing it says is the
     // answer.
     codex.args(["exec", "--json"]);
@@ -50,6 +103,13 @@ fn review(mut codex: Command, prompt: &str, servers: &[String], schema_file: Opt
         // There is nobody to approve anything. What the sandbox stops goes
         // back to the model as a failure.
         .args(["--config", r#"approval_policy="never""#]);
+    // Without either, codex runs as the user's settings for it say.
+    if let Some(model) = &with.model {
+        codex.args(["--model", model]);
+    }
+    if let Some(effort) = &with.effort {
+        codex.args(["--config", &format!(r#"model_reasoning_effort="{effort}""#)]);
+    }
     // The tools of an MCP server run outside the sandbox, and one that
     // needs no approval could change a file. A server is turned off by its
     // name: codex has no setting that turns them all off.
@@ -235,7 +295,8 @@ mod tests {
     fn the_reviewer_runs_in_a_sandbox_that_only_reads() {
         let servers = ["notes".to_string(), "issue-tracker".to_string()];
         let schema_file = Path::new("/cache/orbital/codex-schema.json");
-        let args = args(&review(Command::new("/bin/codex"), "--help me review", &servers, Some(schema_file)));
+        let with = ModelChoice::default();
+        let args = args(&review(Command::new("/bin/codex"), "--help me review", &servers, Some(schema_file), &with));
         assert_eq!(&args[..4], ["exec", "--json", "--output-schema", "/cache/orbital/codex-schema.json"]);
         let sandbox = args.iter().position(|arg| arg == "--sandbox").unwrap();
         assert_eq!(args[sandbox + 1], "read-only");
@@ -249,9 +310,58 @@ mod tests {
         assert_eq!(&args[args.len() - 2..], ["--", "--help me review"]);
 
         // With nowhere to keep the schema, codex is run without it.
-        let args = self::args(&review(Command::new("/bin/codex"), "Review this.", &[], None));
+        let args = self::args(&review(Command::new("/bin/codex"), "Review this.", &[], None, &with));
         assert_eq!(&args[..3], ["exec", "--json", "--sandbox"]);
         assert!(!args.iter().any(|arg| arg.starts_with("mcp_servers.")));
+        // The model and the effort are left to codex.
+        assert!(!args.iter().any(|arg| arg == "--model" || arg.starts_with("model_reasoning_effort")));
+    }
+
+    #[test]
+    fn the_reviewer_runs_with_the_model_and_effort_picked() {
+        let with = ModelChoice { model: Some("gpt-6-luna".to_string()), effort: Some("high".to_string()) };
+        let args = args(&review(Command::new("/bin/codex"), "Review this.", &[], None, &with));
+        let model = args.iter().position(|arg| arg == "--model").unwrap();
+        assert_eq!(&args[model..model + 4], ["--model", "gpt-6-luna", "--config", r#"model_reasoning_effort="high""#]);
+        // The prompt is still last.
+        assert_eq!(&args[args.len() - 2..], ["--", "Review this."]);
+
+        // An effort alone is given to the model that codex is set to run.
+        let with = ModelChoice { model: None, effort: Some("low".to_string()) };
+        let args = self::args(&review(Command::new("/bin/codex"), "Review this.", &[], None, &with));
+        assert!(args.contains(&r#"model_reasoning_effort="low""#.to_string()));
+        assert!(!args.contains(&"--model".to_string()));
+    }
+
+    #[test]
+    fn codex_is_asked_for_its_models() {
+        let levels = |efforts: &[&str]| {
+            efforts.iter().map(|effort| json!({"effort": effort, "description": ""})).collect::<Vec<_>>()
+        };
+        let (kept_back, offered) = (levels(&["low"]), levels(&["low", "medium", "high"]));
+        let listed = json!({"models": [
+            {"slug": "gpt-reserve", "display_name": "GPT-Reserve", "visibility": "hide", "supported_reasoning_levels": kept_back},
+            {"slug": "gpt-6-luna", "display_name": "GPT-6-Luna", "visibility": "list", "supported_reasoning_levels": offered},
+            {"slug": "gpt-5.6-luna", "visibility": "list", "priority": 4},
+        ]});
+        let efforts = ["low", "medium", "high"].map(str::to_string).to_vec();
+        let expected = [
+            Model { id: "gpt-6-luna".to_string(), name: "GPT-6-Luna".to_string(), efforts },
+            Model { id: "gpt-5.6-luna".to_string(), name: "gpt-5.6-luna".to_string(), efforts: Vec::new() },
+        ];
+        assert_eq!(listed_models(&listed.to_string()), expected);
+        assert_eq!(listed_models("error: unrecognized subcommand 'models'"), []);
+
+        // A program to stand for codex, which lists what `$LISTED` holds.
+        let codex = || {
+            let mut codex = Command::new("/bin/sh");
+            codex.args(["-c", r#"[ "$*" = "debug models" ] && printf '%s' "$LISTED" || exit 2"#, "codex"]);
+            codex.env("LISTED", listed.to_string());
+            codex
+        };
+        assert_eq!(models(&codex), expected);
+        // One that can't list them has none to offer.
+        assert_eq!(models(&|| Command::new("/nonexistent/codex")), []);
     }
 
     #[test]

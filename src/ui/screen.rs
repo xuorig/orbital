@@ -42,7 +42,8 @@ const FILE_HINTS: Hints = &[
 ];
 
 /// The hints while a reviewer is being picked, on either screen.
-const PICKING_HINTS: Hints = &[("j/k", "move"), ("enter", "review"), ("1-9", "pick"), ("esc", "cancel")];
+const PICKING_HINTS: Hints =
+    &[("j/k", "move"), ("m", "model"), ("e", "effort"), ("enter", "review"), ("1-9", "pick"), ("esc", "cancel")];
 
 /// The hints while the cursor is on a suggestion, on either screen.
 const SUGGESTION_HINTS: Hints = &[
@@ -83,7 +84,7 @@ pub fn of(app: &App) -> Screen<'_> {
     };
     if app.is_editing() {
         Screen { hints: EDITING_HINTS, ..screen }
-    } else if app.picker().is_some() {
+    } else if app.is_picking() {
         Screen { hints: PICKING_HINTS, ..screen }
     } else if app.on_suggestion() {
         Screen { hints: SUGGESTION_HINTS, ..screen }

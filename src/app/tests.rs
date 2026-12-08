@@ -623,7 +623,8 @@ fn review(app: &mut App, findings: Vec<Finding>) {
 /// An installed agent that can review, which is never run.
 fn reviewer(name: &'static str, program: &'static str) -> Reviewer {
     let recipe = Recipe {
-        command: |program, _, _| Ok(program()),
+        command: |program, _, _, _| Ok(program()),
+        models: |_| Vec::new(),
         runs_commands: false,
         activity: |_| None,
         answer: |_, _| bail!("unused"),
@@ -648,10 +649,14 @@ fn a_review_starts_without_a_summary_when_there_is_no_agent_to_ask() {
     assert_eq!(app.reviewing, None);
     assert_eq!(notice(&app), "Still finding out which agents are installed. Press R again in a moment.");
 
-    // The only one installed reviews, without being picked.
+    // Even the only one installed is picked, and nothing starts until
+    // then.
     app.set_reviewers(vec![reviewer("Tester", "tester")]);
     app.handle(Command::Review);
-    assert!(app.picker().is_none());
+    assert!(app.is_picking());
+    assert_eq!(app.reviewing, None);
+    app.pick(Pick::Choose);
+    assert!(!app.is_picking());
     assert!(matches!(app.reviewing, Some(Reviewing::Reviewer { name: "Tester", .. })));
     assert_eq!(notice(&app), "Reviewing without a summary of the work: there is no agent pane to ask.");
 
@@ -662,6 +667,7 @@ fn a_review_starts_without_a_summary_when_there_is_no_agent_to_ask() {
 
     let request = app.take_review_request().unwrap();
     assert_eq!(request.reviewer.program, "tester");
+    assert_eq!(request.with, ModelChoice::default());
     let [changes] = request.changes.as_slice() else { panic!("expected the changes to one file") };
     assert_eq!(changes.path, "a.rs");
     assert!(changes.text.starts_with("=== a.rs (modified)\n@@ -1,3 +1,3 @@\n1 1   first\n"));
@@ -743,6 +749,7 @@ fn a_review_that_fails_says_so_and_keeps_the_suggestions() {
     // Another review starts with a clean slate.
     app.set_reviewers(vec![reviewer("Tester", "tester")]);
     app.handle(Command::Review);
+    app.pick(Pick::Choose);
     assert_eq!(app.last_review, None);
 }
 
@@ -1007,6 +1014,7 @@ fn findings_on_files_that_left_the_screen_wait_for_them() {
     let mut app = app_with(vec![("a.rs", parse_diff(DIFF))]);
     app.set_reviewers(vec![reviewer("Tester", "tester")]);
     app.handle(Command::Review);
+    app.pick(Pick::Choose);
     assert!(app.take_review_request().is_some());
 
     // The changes leave the screen while the reviewer works, as they do
@@ -1089,7 +1097,7 @@ fn n_goes_down_the_diff_whatever_the_line_numbers() {
 fn a_reviewer_is_picked_when_several_are_installed() {
     let mut app = app_with_open_diff();
     app.set_reviewers(vec![reviewer("One", "one"), reviewer("Two", "two"), reviewer("Three", "three")]);
-    let selected = |app: &App| app.picker().map(|(reviewers, selected)| reviewers[selected].program);
+    let selected = |app: &App| app.picker().map(|(offered, selected)| offered[selected].reviewer.program);
 
     // With nothing to go by, the first is offered. Nothing starts yet.
     app.handle(Command::Review);
@@ -1123,6 +1131,69 @@ fn a_reviewer_is_picked_when_several_are_installed() {
     app.pick(Pick::Number(3));
     assert!(matches!(app.reviewing, Some(Reviewing::Reviewer { name: "Three", .. })));
     assert_eq!(app.last_reviewer.as_deref(), Some("three"));
+}
+
+/// A model with this id, named by the id in capitals.
+fn model(id: &str, efforts: &[&str]) -> Model {
+    let efforts = efforts.iter().map(|effort| effort.to_string()).collect();
+    Model { id: id.to_string(), name: id.to_uppercase(), efforts }
+}
+
+/// What the picker shows each reviewer would review with: its model and
+/// its effort, each a dash when it is left to the agent.
+fn offered_with(app: &App) -> Vec<String> {
+    let (offered, _) = app.picker().expect("a reviewer is being picked");
+    let with = |offered: &Offered| format!("{} {}", offered.model.unwrap_or("-"), offered.effort.unwrap_or("-"));
+    offered.iter().map(with).collect()
+}
+
+#[test]
+fn a_reviewer_is_picked_with_its_model_and_effort() {
+    let mut app = app_with_open_diff();
+    app.set_reviewers(vec![reviewer("One", "one"), reviewer("Two", "two")]);
+    app.handle(Command::Review);
+    assert_eq!(offered_with(&app), ["- -", "- -"]);
+
+    // Until a reviewer has said which models it has, there is none to go
+    // to, and one that couldn't say is left with its own.
+    app.pick(Pick::NextModel);
+    assert_eq!(notice(&app), "Still asking One which models it has. Press m again in a moment.");
+    app.pick(Pick::NextEffort);
+    assert_eq!(notice(&app), "Still asking One which models it has. Press e again in a moment.");
+    app.set_models("one", vec![model("large", &["low", "high", "max"]), model("small", &["low", "high"])]);
+    app.set_models("two", Vec::new());
+    app.pick(Pick::Down);
+    app.pick(Pick::NextModel);
+    assert_eq!(notice(&app), "Two didn't say which models it has, so it reviews with its own.");
+    app.pick(Pick::NextEffort);
+    assert_eq!(notice(&app), "Two has no effort to pick apart from its model.");
+    assert_eq!(offered_with(&app), ["- -", "- -"]);
+
+    // The keys go round the models and the efforts of the selected one,
+    // and another key clears what the last had to say.
+    press_picks(&mut app, &[Pick::Up, Pick::NextModel, Pick::NextModel, Pick::PreviousEffort]);
+    assert_eq!(notice(&app), "");
+    assert_eq!(offered_with(&app), ["SMALL high", "- -"]);
+    press_picks(&mut app, &[Pick::PreviousModel, Pick::NextEffort]);
+    assert_eq!(offered_with(&app), ["LARGE max", "- -"]);
+
+    // The review is run with what was picked, which is kept for the next.
+    app.pick(Pick::Choose);
+    let request = app.take_review_request().unwrap();
+    assert_eq!(request.reviewer.program, "one");
+    assert_eq!(request.with, ModelChoice { model: Some("large".to_string()), effort: Some("max".to_string()) });
+    review(&mut app, Vec::new());
+    app.handle(Command::Review);
+    assert_eq!(offered_with(&app), ["LARGE max", "- -"]);
+
+    // Going round to the agent's own again leaves nothing to keep.
+    press_picks(&mut app, &[Pick::NextEffort, Pick::PreviousModel]);
+    assert_eq!(offered_with(&app), ["- -", "- -"]);
+    assert!(app.choices.is_empty());
+
+    // A model that the reviewer no longer lists is named as it was kept.
+    app.choices.insert("two".to_string(), ModelChoice { model: Some("retired".to_string()), effort: None });
+    assert_eq!(offered_with(&app), ["- -", "retired -"]);
 }
 
 #[test]

@@ -7,34 +7,18 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Clear, Paragraph};
 
 use super::theme;
-use crate::providers::Reviewer;
+use crate::app::Offered;
+
+/// What stands for a model that is left to the agent.
+const OWN_MODEL: &str = "default model";
 
 /// Draws the reviewers in a box in the middle of `area`, each with its
-/// number, and a bar beside the `selected` one. `author` is the program of
-/// the agent that made the changes, which is pointed out when it is one of
-/// them: a review by another agent is worth more.
-pub fn render(frame: &mut Frame, area: Rect, reviewers: &[Reviewer], selected: usize, author: Option<&str>) {
-    let name_width = reviewers.iter().map(|reviewer| reviewer.name.len()).max().unwrap_or(0);
-    let lines: Vec<Line> = reviewers
-        .iter()
-        .enumerate()
-        .map(|(index, reviewer)| {
-            let name = format!("{:name_width$}", reviewer.name);
-            let name = if index == selected { Span::raw(name).bold() } else { Span::raw(name) };
-            let mut spans = vec![
-                theme::marker(index == selected),
-                Span::styled(format!("{} ", index + 1), theme::KEY),
-                name,
-                Span::styled(format!("  {}", reviewer.program), theme::DIM),
-            ];
-            if Some(reviewer.program) == author {
-                spans.push(Span::styled("  made the changes", theme::DIM));
-            }
-            spans.push(Span::raw(" "));
-            Line::from(spans)
-        })
-        .collect();
-
+/// number and what it would review with, and a bar beside the `selected`
+/// one. `author` is the program of the agent that made the changes, which
+/// is pointed out when it is one of them: a review by another agent is
+/// worth more.
+pub fn render(frame: &mut Frame, area: Rect, offered: &[Offered], selected: usize, author: Option<&str>) {
+    let lines = lines(offered, selected, author);
     let title = " Review with ";
     let widest = lines.iter().map(Line::width).max().unwrap_or(0).max(title.len() + 2);
     // The box is the lines and a border around them, and never larger than
@@ -50,4 +34,78 @@ pub fn render(frame: &mut Frame, area: Rect, reviewers: &[Reviewer], selected: u
     let block = Block::bordered().title(title).border_style(theme::SUGGESTION);
     frame.render_widget(Clear, around);
     frame.render_widget(Paragraph::new(lines).block(block), around);
+}
+
+/// A line for each reviewer: its number, its name, its program, and the
+/// model and effort it would review with.
+fn lines<'a>(offered: &[Offered<'a>], selected: usize, author: Option<&str>) -> Vec<Line<'a>> {
+    let widest = |text: fn(&Offered) -> &'static str| offered.iter().map(|offered| text(offered).len()).max();
+    let name_width = widest(|offered| offered.reviewer.name).unwrap_or(0);
+    let program_width = widest(|offered| offered.reviewer.program).unwrap_or(0);
+    let lines = offered.iter().enumerate().map(|(index, offered)| {
+        let reviewer = offered.reviewer;
+        let name = format!("{:name_width$}", reviewer.name);
+        let name = if index == selected { Span::raw(name).bold() } else { Span::raw(name) };
+        let mut spans = vec![
+            theme::marker(index == selected),
+            Span::styled(format!("{} ", index + 1), theme::KEY),
+            name,
+            Span::styled(format!("  {:program_width$}  ", reviewer.program), theme::DIM),
+            match offered.model {
+                Some(model) => Span::raw(model),
+                None => Span::styled(OWN_MODEL, theme::DIM),
+            },
+        ];
+        if let Some(effort) = offered.effort {
+            spans.extend([Span::styled(" · ", theme::DIM), Span::raw(effort)]);
+        }
+        if Some(reviewer.program) == author {
+            spans.push(Span::styled("  made the changes", theme::DIM));
+        }
+        spans.push(Span::raw(" "));
+        Line::from(spans)
+    });
+    lines.collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::PathBuf;
+
+    use anyhow::bail;
+
+    use super::*;
+    use crate::providers::{Recipe, Reviewer};
+
+    /// An installed agent that can review, which is never run.
+    fn reviewer(name: &'static str, program: &'static str) -> Reviewer {
+        let recipe = Recipe {
+            command: |program, _, _, _| Ok(program()),
+            models: |_| Vec::new(),
+            runs_commands: false,
+            activity: |_| None,
+            answer: |_, _| bail!("unused"),
+        };
+        Reviewer { name, program, path: PathBuf::from("/nonexistent").join(program), recipe, dirs: Vec::new() }
+    }
+
+    #[test]
+    fn each_reviewer_is_listed_with_what_it_reviews_with() {
+        let (claude, codex) = (reviewer("Claude Code", "claude"), reviewer("Codex", "codex"));
+        let agy = reviewer("Antigravity", "agy");
+        let offered = [
+            Offered { reviewer: &claude, model: Some("Opus"), effort: Some("high") },
+            Offered { reviewer: &codex, model: None, effort: Some("low") },
+            Offered { reviewer: &agy, model: None, effort: None },
+        ];
+        let lines: Vec<String> = lines(&offered, 1, Some("agy")).iter().map(Line::to_string).collect();
+        assert_eq!(
+            lines,
+            [
+                " 1 Claude Code  claude  Opus · high ",
+                "▌2 Codex        codex   default model · low ",
+                " 3 Antigravity  agy     default model  made the changes ",
+            ]
+        );
+    }
 }

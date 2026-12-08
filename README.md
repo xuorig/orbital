@@ -132,12 +132,20 @@ by a second agent, and to check each before acting on it, so that it doesn't tak
 the reviewer's word for yours. A new review replaces the suggestions of the last.
 
 Orbital can review with Claude Code's `claude`, with [Codex](https://openai.com/codex)'s
-`codex` and with [Antigravity](https://antigravity.google)'s `agy`. When more than one
-is installed, `R` asks which: `j` and `k` move, `enter` or a reviewer's number picks,
-and `esc` cancels. It starts on the one you picked last, and the first time on one that
-isn't the agent that made the changes, since another agent has other blind spots.
+`codex` and with [Antigravity](https://antigravity.google)'s `agy`. `R` asks which of
+the installed ones: `j` and `k` move, `enter` or a reviewer's number picks, and `esc`
+cancels. It starts on the one you picked last, and the first time on one that isn't the
+agent that made the changes, since another agent has other blind spots.
 `orbital agents` lists the agents Orbital knows, where each is installed, and which can
 review.
+
+Each reviewer is listed with the model it reviews with and the effort it puts in. On
+the selected one, `m` goes to its next model and `e` to the next effort that model
+takes, and `M` and `E` go back. Codex and Antigravity are asked for their models, and
+Claude Code is offered by the names it takes its latest ones by. An Antigravity model
+has its effort in its name, so there is none to pick apart from it. A reviewer on
+`default model`, or with no effort beside it, runs as your own settings for that agent
+say. What you pick is kept for the repository, with the reviewer you picked last.
 
 The reviewer is shown about 100 kB of changes at most. Past that, lock files are the
 first to be left out, and the files left out are named for the reviewer to read
@@ -224,7 +232,8 @@ The code is a Cargo workspace:
 - `src/providers.rs` lists the agents Orbital knows, and finds the ones that are
   installed. To add an agent, add it to `PROVIDERS`. For Orbital to review with it,
   give it a recipe in a module under `src/providers`, as `antigravity.rs` does: the
-  command that runs it once, and how to read its answer.
+  command that runs it once with a model and an effort, the models it has, and how
+  to read its answer.
 - `src/reviewer.rs` words what a reviewer is asked and reads its findings, and
   `src/summary.rs` is how the agent's summary of its work gets to Orbital.
 - `src/update.rs` finds newer releases and installs them.

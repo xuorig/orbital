@@ -84,9 +84,9 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
     if view.focus.is_none() {
         comment_summary::render(frame, summary, &view.review);
     }
-    if let Some((reviewers, selected)) = view.picker() {
+    if let Some((offered, selected)) = view.picker() {
         let author = view.agent.as_ref().and_then(|agent| agent.program());
-        picker::render(frame, whole_body, reviewers, selected, author);
+        picker::render(frame, whole_body, &offered, selected, author);
     }
     draw_header(frame, header, screen.title, view);
     if let Some(review_status) = &review_status {

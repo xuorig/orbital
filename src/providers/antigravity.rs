@@ -8,9 +8,9 @@ use anyhow::{Result, bail};
 use serde::Deserialize;
 use serde_json::Value;
 
-use super::{Activity, Recipe};
+use super::{Activity, LISTING_TIMEOUT, Model, ModelChoice, Recipe, stdout_within};
 
-pub const RECIPE: Recipe = Recipe { command, runs_commands: false, activity, answer };
+pub const RECIPE: Recipe = Recipe { command, models, runs_commands: false, activity, answer };
 
 /// Settings for the one run, which are never saved. Without a terminal agy
 /// edits files in the work tree unasked, and these rules are what stop it:
@@ -21,7 +21,27 @@ pub const RECIPE: Recipe = Recipe { command, runs_commands: false, activity, ans
 /// terminal it has no tool that searches, other than a command.
 const SETTINGS: &str = r#"{"permissions":{"deny":["command(*)","write_file(*)"]}}"#;
 
-fn command(program: &dyn Fn() -> Command, prompt: &str, schema: &str) -> Result<Command> {
+/// The models that agy has, which it is asked for, and which it asks
+/// Google for.
+fn models(program: &dyn Fn() -> Command) -> Vec<Model> {
+    let mut agy = program();
+    agy.arg("models");
+    stdout_within(agy, LISTING_TIMEOUT).map(|listed| listed_models(&listed)).unwrap_or_default()
+}
+
+/// The models in what `agy models` printed: one a line, as what agy takes
+/// it by, a tab, and its name. How hard a model thinks is part of which
+/// model it is, such as `gemini-4-hydrogen-high`, so there is no effort to
+/// pick apart from it.
+fn listed_models(listed: &str) -> Vec<Model> {
+    let models = listed.lines().filter_map(|line| {
+        let (id, name) = line.split_once('\t')?;
+        Some(Model { id: id.trim().to_string(), name: name.trim().to_string(), efforts: Vec::new() })
+    });
+    models.collect()
+}
+
+fn command(program: &dyn Fn() -> Command, prompt: &str, schema: &str, with: &ModelChoice) -> Result<Command> {
     let mut command = program();
     command
         // The prompt is attached to its flag, so that no other argument can
@@ -32,6 +52,10 @@ fn command(program: &dyn Fn() -> Command, prompt: &str, schema: &str) -> Result<
         // agy is given no time limit of its own: the one Orbital keeps is
         // the same for every reviewer.
         .args(["--settings", SETTINGS]);
+    // Without one, agy runs the model that the user's settings for it say.
+    if let Some(model) = &with.model {
+        command.args(["--model", model]);
+    }
     Ok(command)
 }
 
@@ -68,6 +92,9 @@ struct Outcome {
     status: String,
     #[serde(default)]
     response: String,
+    /// Why the run failed, when it did, such as a quota that is used up.
+    #[serde(default)]
+    error: String,
     /// The answer as the schema shapes it, when agy got that far.
     structured_output: Option<Value>,
 }
@@ -88,6 +115,11 @@ fn answer(stdout: &str, stderr: &str) -> Result<String> {
     }
     if !result.response.trim().is_empty() {
         return Ok(result.response);
+    }
+    // It is shown as the start of a sentence, which ends after it.
+    let error = result.error.trim().trim_end_matches('.');
+    if !error.is_empty() {
+        bail!("Antigravity failed: {error}");
     }
     // A tool that isn't allowed can end the run with nothing said.
     let mut refused: Vec<String> = events().filter_map(|event| refused(&event["step_update"])).collect();
@@ -120,10 +152,43 @@ mod tests {
 
     #[test]
     fn the_prompt_cannot_be_taken_for_a_flag() {
-        let command = command(&|| Command::new("/bin/agy"), "--help me review", "{}").unwrap();
-        let args: Vec<_> = command.get_args().map(|arg| arg.to_string_lossy().into_owned()).collect();
-        assert_eq!(args[0], "--print=--help me review");
-        assert!(args.contains(&SETTINGS.to_string()));
+        let args = |with: &ModelChoice| {
+            let command = command(&|| Command::new("/bin/agy"), "--help me review", "{}", with).unwrap();
+            command.get_args().map(|arg| arg.to_string_lossy().into_owned()).collect::<Vec<_>>()
+        };
+        let left_to_agy = args(&ModelChoice::default());
+        assert_eq!(left_to_agy[0], "--print=--help me review");
+        assert!(left_to_agy.contains(&SETTINGS.to_string()));
+        assert!(!left_to_agy.contains(&"--model".to_string()));
+
+        // The model that was picked is the one agy runs.
+        let with = ModelChoice { model: Some("gemini-4-hydrogen-low".to_string()), effort: None };
+        let picked = args(&with);
+        assert_eq!(&picked[picked.len() - 2..], ["--model", "gemini-4-hydrogen-low"]);
+    }
+
+    #[test]
+    fn agy_is_asked_for_its_models() {
+        let listed = "gemini-4-hydrogen-high\tGemini 4 Hydrogen (High)\ngemini-4-hydrogen-low\tGemini 4 Hydrogen (Low)";
+        let model = |id: &str, name: &str| Model { id: id.to_string(), name: name.to_string(), efforts: Vec::new() };
+        let expected = [
+            model("gemini-4-hydrogen-high", "Gemini 4 Hydrogen (High)"),
+            model("gemini-4-hydrogen-low", "Gemini 4 Hydrogen (Low)"),
+        ];
+        assert_eq!(listed_models(listed), expected);
+        // A line that names no model isn't one.
+        assert_eq!(listed_models("Fetching available models...\n"), []);
+
+        // A program to stand for agy, which lists what `$LISTED` holds.
+        let agy = || {
+            let mut agy = Command::new("/bin/sh");
+            let script = r#"echo 'Fetching available models...' >&2; [ "$*" = models ] && printf '%s' "$LISTED""#;
+            agy.args(["-c", script, "agy"]);
+            agy.env("LISTED", listed);
+            agy
+        };
+        assert_eq!(models(&agy), expected);
+        assert_eq!(models(&|| Command::new("/nonexistent/agy")), []);
     }
 
     #[test]
@@ -170,5 +235,11 @@ mod tests {
 
         let error = answer(&ended(r#"{"status":"ERROR","response":""}"#), "").unwrap_err().to_string();
         assert_eq!(error, "Antigravity gave no answer (status ERROR)");
+
+        // The reason agy gives for a failure is the one shown, and not
+        // the same again from what it said went wrong.
+        let failed = ended(r#"{"status":"ERROR","response":"","error":"Individual quota reached. Resets in 156h48m13s."}"#);
+        let error = answer(&failed, "error: Individual quota reached. Resets in 156h48m13s.").unwrap_err().to_string();
+        assert_eq!(error, "Antigravity failed: Individual quota reached. Resets in 156h48m13s");
     }
 }

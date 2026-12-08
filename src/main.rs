@@ -95,6 +95,9 @@ enum Message {
     ReviewerDoing(providers::Activity),
     /// The installed agents that can review were found.
     Reviewers(Vec<providers::Reviewer>),
+    /// The reviewer with this program said which models it can review
+    /// with, or couldn't.
+    Models(&'static str, Vec<providers::Model>),
     /// A review by another agent finished, or failed.
     Reviewed(Result<reviewer::Outcome>),
 }
@@ -176,7 +179,7 @@ fn run(terminal: &mut DefaultTerminal, app: &mut App, check_for_update: bool) ->
                         if let Some(edit) = keys::edit(key) {
                             app.edit(edit);
                         }
-                    } else if app.picker().is_some() {
+                    } else if app.is_picking() {
                         // While a reviewer is picked, keys are for that.
                         if let Some(pick) = keys::pick(key) {
                             app.pick(pick);
@@ -188,6 +191,7 @@ fn run(terminal: &mut DefaultTerminal, app: &mut App, check_for_update: bool) ->
                 Message::FilesChanged => files_changed = true,
                 Message::UpdateAvailable(version) => app.update = Some(version),
                 Message::Reviewers(reviewers) => app.set_reviewers(reviewers),
+                Message::Models(program, models) => app.set_models(program, models),
                 Message::ReviewerDoing(activity) => app.reviewer_doing(activity),
                 Message::Reviewed(outcome) => app.reviewed(outcome),
                 // Drawing again is all that a new size calls for.
@@ -224,10 +228,17 @@ fn read_keys(sender: Sender<Message>) {
 }
 
 /// Sends the installed agents that can review, from a thread, since finding
-/// them starts a shell.
+/// them starts a shell. The models of each follow, from a thread of its
+/// own: an agent may ask its maker's servers for them, and the others
+/// aren't kept waiting for that.
 fn find_reviewers(sender: Sender<Message>) {
     thread::spawn(move || {
-        let _ = sender.send(Message::Reviewers(providers::reviewers()));
+        let reviewers = providers::reviewers();
+        let _ = sender.send(Message::Reviewers(reviewers.clone()));
+        for reviewer in reviewers {
+            let sender = sender.clone();
+            thread::spawn(move || drop(sender.send(Message::Models(reviewer.program, reviewer.models()))));
+        }
     });
 }
 

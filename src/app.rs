@@ -6,7 +6,7 @@ mod rows;
 #[cfg(test)]
 mod tests;
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::PathBuf;
 use std::time::Instant;
 
@@ -16,7 +16,7 @@ use crate::agent::Agent;
 use crate::cursor::Cursor;
 use crate::git::{FileChange, FileDiff, Repo};
 use crate::keys::{Command, Edit, Motion, Pick};
-use crate::providers::{Activity, Reviewer};
+use crate::providers::{Activity, Model, ModelChoice, Reviewer};
 use crate::review::{Anchor, Comment, Review, comment_count, location};
 use crate::reviewer::{self, Outcome, Request};
 use crate::saved::{Saved, Store};
@@ -58,6 +58,12 @@ pub struct App {
     /// The installed agents that can review. Finding them takes a moment,
     /// so they aren't known right from the start.
     reviewers: Option<Vec<Reviewer>>,
+    /// The models that each of them can review with, by its program, once
+    /// its program has said. Asking takes longer than finding them does.
+    models: HashMap<&'static str, Vec<Model>>,
+    /// The model that each reviewer reviews with and the effort it puts
+    /// in, by its program, where one was picked.
+    choices: BTreeMap<String, ModelChoice>,
     /// The files whose changes the reviewer of the review under way was
     /// given.
     review_paths: HashSet<String>,
@@ -143,6 +149,16 @@ pub enum Reviewed {
     Failed(String),
 }
 
+/// A reviewer that can be picked, and what it would review with.
+pub struct Offered<'a> {
+    pub reviewer: &'a Reviewer,
+    /// The name of the model that was picked for it. None when the model
+    /// is left to the agent.
+    pub model: Option<&'a str>,
+    /// The effort that was picked for it, likewise.
+    pub effort: Option<&'a str>,
+}
+
 /// The bases in the order the `b` key goes through them.
 const BASES: [Base; 4] = [Base::Start, Base::LastReview, Base::Branch, Base::LastCommit];
 
@@ -195,6 +211,8 @@ impl App {
             review_paths: HashSet::new(),
             unplaced: HashSet::new(),
             reviewers: None,
+            models: HashMap::new(),
+            choices: BTreeMap::new(),
             picking: None,
             reviewer: None,
             last_reviewer: None,
@@ -347,27 +365,101 @@ impl App {
         self.reviewers = Some(reviewers);
     }
 
-    /// The reviewers to pick from and the one selected, while one is being
-    /// picked. Keys then go to [`App::pick`].
-    pub fn picker(&self) -> Option<(&[Reviewer], usize)> {
-        Some((self.reviewers.as_deref()?, self.picking?))
+    /// Takes the models that the reviewer with this program can review
+    /// with, once its program has said. None when it couldn't say.
+    pub fn set_models(&mut self, program: &'static str, models: Vec<Model>) {
+        self.models.insert(program, models);
     }
 
-    /// Changes which reviewer is selected, or settles on one and starts the
-    /// review, or gives up picking.
+    /// Whether a reviewer is being picked. Keys then go to [`App::pick`].
+    pub fn is_picking(&self) -> bool {
+        self.reviewers.is_some() && self.picking.is_some()
+    }
+
+    /// The reviewers to pick from, each with what it would review with,
+    /// and the one selected, while one is being picked.
+    pub fn picker(&self) -> Option<(Vec<Offered<'_>>, usize)> {
+        let (reviewers, selected) = (self.reviewers.as_deref()?, self.picking?);
+        let offered = reviewers.iter().map(|reviewer| {
+            let picked = self.choices.get(reviewer.program);
+            let id = picked.and_then(|picked| picked.model.as_deref());
+            let models = self.models.get(reviewer.program).map(Vec::as_slice).unwrap_or_default();
+            // A model that the reviewer doesn't list is named by what its
+            // program takes it by.
+            let name = models.iter().find(|model| Some(model.id.as_str()) == id).map(|model| model.name.as_str());
+            Offered { reviewer, model: name.or(id), effort: picked.and_then(|picked| picked.effort.as_deref()) }
+        });
+        Some((offered.collect(), selected))
+    }
+
+    /// Changes which reviewer is selected or what it reviews with, or
+    /// settles on one and starts the review, or gives up picking.
     pub fn pick(&mut self, pick: Pick) {
-        let Some((reviewers, selected)) = self.picker() else {
+        let (Some(reviewers), Some(selected)) = (&self.reviewers, self.picking) else {
             return;
         };
-        let last = reviewers.len().saturating_sub(1);
+        self.notice = None;
+        let count = reviewers.len();
         match pick {
             Pick::Up => self.picking = Some(selected.saturating_sub(1)),
-            Pick::Down => self.picking = Some((selected + 1).min(last)),
+            Pick::Down => self.picking = Some((selected + 1).min(count.saturating_sub(1))),
             Pick::Cancel => self.picking = None,
             Pick::Choose => self.begin_review(selected),
             // The reviewers are numbered from 1.
-            Pick::Number(number) if (1..=reviewers.len()).contains(&number) => self.begin_review(number - 1),
+            Pick::Number(number) if (1..=count).contains(&number) => self.begin_review(number - 1),
             Pick::Number(_) => {}
+            Pick::NextModel => self.turn_model(selected, false),
+            Pick::PreviousModel => self.turn_model(selected, true),
+            Pick::NextEffort => self.turn_effort(selected, false),
+            Pick::PreviousEffort => self.turn_effort(selected, true),
+        }
+    }
+
+    /// Has the reviewer at `index` review with the next of its models, or
+    /// with `back` the one before.
+    fn turn_model(&mut self, index: usize, back: bool) {
+        let Some(reviewer) = self.reviewers.as_ref().and_then(|reviewers| reviewers.get(index)) else {
+            return;
+        };
+        let name = reviewer.name;
+        match self.models.get(reviewer.program).map(Vec::is_empty) {
+            None => self.info(format!("Still asking {name} which models it has. Press m again in a moment.")),
+            Some(true) => self.info(format!("{name} didn't say which models it has, so it reviews with its own.")),
+            Some(false) => self.turn(index, |choice, models| choice.turn_model(models, back)),
+        }
+    }
+
+    /// Has the reviewer at `index` put in the next effort that its model
+    /// can be run at, or with `back` the one before.
+    fn turn_effort(&mut self, index: usize, back: bool) {
+        let Some(reviewer) = self.reviewers.as_ref().and_then(|reviewers| reviewers.get(index)) else {
+            return;
+        };
+        let (name, program) = (reviewer.name, reviewer.program);
+        let before = self.choices.get(program).cloned();
+        self.turn(index, |choice, models| choice.turn_effort(models, back));
+        // There was no other effort to go to.
+        if self.choices.get(program) == before.as_ref() {
+            match self.models.contains_key(program) {
+                true => self.info(format!("{name} has no effort to pick apart from its model.")),
+                false => self.info(format!("Still asking {name} which models it has. Press e again in a moment.")),
+            }
+        }
+    }
+
+    /// Changes what the reviewer at `index` reviews with as `turn` does,
+    /// given the models it has.
+    fn turn(&mut self, index: usize, turn: impl FnOnce(&mut ModelChoice, &[Model])) {
+        let Some(reviewer) = self.reviewers.as_ref().and_then(|reviewers| reviewers.get(index)) else {
+            return;
+        };
+        let program = reviewer.program;
+        let models = self.models.get(program).map(Vec::as_slice).unwrap_or_default();
+        let mut choice = self.choices.remove(program).unwrap_or_default();
+        turn(&mut choice, models);
+        // One that leaves both to the agent is no choice to keep.
+        if choice != ModelChoice::default() {
+            self.choices.insert(program.to_string(), choice);
         }
     }
 
@@ -470,8 +562,9 @@ impl App {
         let Some(store) = &mut self.store else {
             return;
         };
-        let reviewer = self.last_reviewer.as_deref();
-        let saved = Saved::new(&self.review, &self.suggestions, self.reviewed_tree.as_deref(), reviewer);
+        let mut saved = Saved::new(&self.review, &self.suggestions, self.reviewed_tree.as_deref());
+        saved.reviewer = self.last_reviewer.clone();
+        saved.models = self.choices.clone();
         if let Err(err) = store.write(&saved) {
             self.error(err);
         }
@@ -496,6 +589,9 @@ impl App {
         self.review = saved.review();
         self.suggestions = saved.suggestions();
         self.last_reviewer = saved.reviewer;
+        // The file is one that anything can write, and what it names goes
+        // into the command that runs a reviewer.
+        self.choices = saved.models.into_iter().filter(|(_, choice)| choice.is_plain()).collect();
         self.store = Some(store);
         if !self.review.is_empty() {
             let count = comment_count(self.review.len());
@@ -929,7 +1025,7 @@ impl App {
     }
 
     /// Starts a review of the changes by another agent, which is picked
-    /// first when more than one is installed. Asked again while the
+    /// first, along with the model it reviews with. Asked again while the
     /// agent's summary is awaited, the review starts without it.
     fn request_review(&mut self) {
         match self.reviewing {
@@ -945,7 +1041,8 @@ impl App {
         };
         match reviewers.len() {
             0 => self.error("None of the agents Orbital can review with is installed. Run orbital agents to list them."),
-            1 => self.begin_review(0),
+            // Even the only one installed is picked, since that is where
+            // its model is.
             _ => self.picking = Some(self.offered_reviewer(reviewers)),
         }
     }
@@ -1007,6 +1104,7 @@ impl App {
             return self.error("No reviewer was picked. Press R to pick one.");
         };
         let name = reviewer.name;
+        let with = self.choices.get(reviewer.program).cloned().unwrap_or_default();
         let root = self.repo.as_ref().map_or(self.dir.as_path(), |repo| repo.root());
         let files = self.files.iter().map(|file| (&file.change, &file.diff));
         let comments = self.review.iter();
@@ -1014,6 +1112,7 @@ impl App {
         self.review_paths = self.files.iter().map(|file| file.path().to_string()).collect();
         self.review_request = Some(Request {
             reviewer,
+            with,
             root: root.to_path_buf(),
             changes: reviewer::changes(files),
             summary,
