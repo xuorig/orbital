@@ -111,8 +111,9 @@ agent's reasons for thinking the change is right.
 1. Orbital pastes a request into your agent's prompt, to sum up what it was asked
    to do. The agent answers by running `orbital summary`, with the summary on
    standard input. `R` again starts the review without waiting for it.
-2. The reviewer is given the summary, the changes and your comments so far. It
-   can read the repository, and can't change files. Only Codex can run commands,
+2. The reviewer is given the summary, the changes and your comments so far, and
+   what [your settings](#settings) and the repository ask of a review. It can
+   read the repository, and can't change files. Only Codex can run commands,
    which is how it reads, and it runs them in a sandbox that can't write. A review
    takes a few minutes.
 3. What it finds is shown under the lines it is about, as suggestions. The cursor
@@ -150,9 +151,9 @@ say. What you pick is kept for the repository, with the reviewer you picked last
 [Your settings](#settings) can say which reviewer, model and effort a repository
 starts with, and what every review is to look at.
 
-The reviewer is shown about 100 kB of changes at most. Past that, lock files are the
-first to be left out, and the files left out are named for the reviewer to read
-itself. A reviewer that is still at it after 15 minutes is stopped.
+The reviewer is shown about 100 kB of changes at most, and less when the summary,
+your comments or the instructions are long. Past that, lock files are the first to
+be left out, and the files left out are named for the reviewer to read itself. A reviewer that is still at it after 15 minutes is stopped.
 
 What the reviewer finds about a file that has left the screen in the meantime, as
 after `S`, `m` or `b`, is kept and shown when the file is among the changes again.
@@ -286,7 +287,8 @@ The code is a Cargo workspace:
 - `src/ui` draws, and decides nothing.
 - `src/app.rs` holds the state, `src/app/rows.rs` lays out the rows of a screen,
   `src/app/place.rs` keeps the cursor and the comments on their lines as rows
-  change, and `src/keys.rs` turns key presses into commands.
+  change, `src/cursor.rs` is the selected row and how far the screen is scrolled,
+  and `src/keys.rs` turns key presses into commands.
 - `src/agent.rs` is the connection to the agent's pane.
 - `src/watch.rs` notices when files change on disk.
 - `src/providers.rs` lists the agents Orbital knows, and finds the ones that are
