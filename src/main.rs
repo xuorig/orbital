@@ -34,7 +34,7 @@ mod ui;
 mod update;
 mod watch;
 
-use std::path::Path;
+use std::path::PathBuf;
 use std::sync::mpsc::{self, Sender};
 use std::thread;
 use std::time::Duration;
@@ -48,6 +48,7 @@ use ratatui::crossterm::event::{self, Event, KeyEvent, KeyEventKind};
 use agent::Agent;
 use app::App;
 use config::Config;
+use git::Repo;
 use keys::Keymap;
 use watch::Watch;
 
@@ -164,23 +165,26 @@ fn run(terminal: &mut DefaultTerminal, app: &mut App, check_for_update: bool) ->
     }
     find_reviewers(sender.clone());
 
-    // The watch on the work tree, or why it couldn't start, once tried.
-    let mut watch: Option<Result<Watch>> = None;
+    // The watch on the work tree, with the work tree's root, or why it
+    // couldn't start, once tried.
+    let mut watch: Option<(PathBuf, Result<Watch>)> = None;
     let mut keymap = Keymap::default();
     while !app.should_quit {
+        app.tick();
+
         // The work tree may only be found later, when r is pressed in a
-        // directory that has since become a repository.
-        if watch.is_none()
-            && let Some(repo) = &app.repo
+        // directory that has since become a repository, and it gives way
+        // to another when the agent goes to work in that one.
+        if let Some(repo) = &app.repo
+            && watch.as_ref().is_none_or(|(root, _)| root != repo.root())
         {
-            let started = watch_work_tree(repo.root(), repo.git_dir(), &sender);
+            let started = watch_work_tree(repo, &sender);
+            let root = repo.root().to_path_buf();
             if let Err(err) = &started {
                 app.error(format!("{err:#}. Press r to read the changes again."));
             }
-            watch = Some(started);
+            watch = Some((root, started));
         }
-
-        app.tick();
         terminal.draw(|frame| ui::draw(frame, app, tints.as_ref()))?;
 
         // Wait for the next message, for at most one tick, and take with
@@ -280,9 +284,9 @@ fn look_for_update(sender: Sender<Message>) {
     });
 }
 
-/// Starts watching the work tree at `root`, whose repository is `git_dir`.
-/// Each change there sends a message.
-fn watch_work_tree(root: &Path, git_dir: &Path, sender: &Sender<Message>) -> Result<Watch> {
+/// Starts watching the work tree of `repo`. Each change there sends a
+/// message.
+fn watch_work_tree(repo: &Repo, sender: &Sender<Message>) -> Result<Watch> {
     let sender = sender.clone();
-    watch::watch(root, git_dir, move || drop(sender.send(Message::FilesChanged)))
+    watch::watch(repo.root(), repo.git_dir(), repo.common_dir(), move || drop(sender.send(Message::FilesChanged)))
 }

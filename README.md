@@ -67,6 +67,19 @@ Focus the pane your agent runs in and press the key. Orbital opens to its right,
 the agent's directory, and lists every file the agent has changed: staged, unstaged
 and untracked, and committed since Orbital started.
 
+Orbital goes where the agent goes. When the agent starts working in a git
+worktree, as Claude Code does when it is started with `--worktree` or asked to work
+in one, Orbital shows the changes of that worktree within a second or so, and it
+goes back with the agent when the agent leaves. Each worktree has a review of its
+own: comments you haven't sent stay with the checkout they are about, and are there
+again when the agent is back in it. While you write a comment, or while another
+agent reviews, Orbital stays where it is and moves once that is done.
+
+Worktrees kept inside a checkout, as Claude Code keeps them under
+`.claude/worktrees`, aren't listed among that checkout's changes. Orbital follows
+the agent in the pane, and not its subagents: what they do in worktrees of their
+own shows once it reaches the checkout the agent is in.
+
 A file with a small diff shows the diff right under its name, so a few small
 changes can be reviewed without leaving the page. A larger diff starts closed;
 `tab` opens it in place, and `enter` gives the file the whole screen.
@@ -169,8 +182,9 @@ The line under the header counts those apart, and `X` dismisses them.
 The header says what the changes are compared with, and `b` moves to the next of
 these bases:
 
-- **since start**: the commit that was last when Orbital started. This is where
-  Orbital begins, so that what the agent commits stays in view.
+- **since start**: the commit that was last when Orbital started, or when it first
+  followed the agent to the worktree on screen. This is where Orbital begins, so
+  that what the agent commits stays in view.
 - **since your last review**: the files as they were when you last sent a review or
   pressed `m`. Only what the agent did after that is shown.
 - **since main**: where the branch left the main branch (`origin/HEAD`, `main` or

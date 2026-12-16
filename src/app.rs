@@ -8,7 +8,7 @@ mod tests;
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::PathBuf;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
 
@@ -30,8 +30,15 @@ pub use rows::{
     ViewRow, comment_gutter, detached_label, wrap,
 };
 
+/// How often the agent's pane is asked which directory it is working in.
+const ASK_DIR_EVERY: Duration = Duration::from_secs(1);
+
+/// How long it is left alone after it couldn't say.
+const ASK_DIR_AGAIN_AFTER: Duration = Duration::from_secs(10);
+
 pub struct App {
-    /// The directory orbital was started in.
+    /// The directory whose changes are shown: the one orbital was started
+    /// in, and then wherever the agent goes to work.
     pub dir: PathBuf,
     /// The work tree that holds `dir`, when there is one.
     pub repo: Option<Repo>,
@@ -81,6 +88,10 @@ pub struct App {
     /// offered first the next time.
     last_reviewer: Option<String>,
     pub agent: Option<Agent>,
+    /// The directory the agent was last found working in.
+    agent_dir: Option<PathBuf>,
+    /// When the agent's pane is next asked for its directory.
+    ask_dir_at: Instant,
     /// What the last command has to say. The next command clears it.
     pub notice: Option<Notice>,
     /// The version of a release newer than this build, once one is known.
@@ -105,6 +116,9 @@ pub struct App {
     /// The last commit when the repository was found, which is the base
     /// that keeps what the agent commits in view.
     start: Option<String>,
+    /// The start of each work tree that was shown, by its root, so that
+    /// one the agent comes back to still has the start it had.
+    starts: HashMap<PathBuf, String>,
     /// The snapshot of the work tree when it was last reviewed: when the
     /// review was sent, or the changes were marked as reviewed.
     reviewed_tree: Option<String>,
@@ -221,6 +235,8 @@ impl App {
             reviewer: None,
             last_reviewer: None,
             agent,
+            agent_dir: None,
+            ask_dir_at: Instant::now(),
             notice: None,
             update: None,
             should_quit: false,
@@ -231,6 +247,7 @@ impl App {
             review_request: None,
             summary_path: None,
             start: None,
+            starts: HashMap::new(),
             reviewed_tree: None,
             shown_tree: None,
             store: None,
@@ -313,17 +330,82 @@ impl App {
         }
     }
 
-    /// Runs between key presses, to keep the connection to Rex alive, and
-    /// to take the agent's summary once it is there.
+    /// Runs between key presses, to keep the connection to Rex alive, to
+    /// go where the agent has gone, and to take the agent's summary once
+    /// it is there.
     pub fn tick(&mut self) {
         if let Some(agent) = &mut self.agent {
             agent.poll();
+            let now = Instant::now();
+            if now >= self.ask_dir_at {
+                let dir = agent.dir();
+                self.ask_dir_at = now + if dir.is_some() { ASK_DIR_EVERY } else { ASK_DIR_AGAIN_AFTER };
+                if let Some(dir) = dir {
+                    self.follow(dir);
+                }
+            }
         }
         if matches!(self.reviewing, Some(Reviewing::Summary { .. }))
             && let Some(summary) = self.summary_path.as_deref().and_then(summary::take)
         {
             self.start_reviewer(Some(summary));
         }
+    }
+
+    /// Goes where the agent went. `dir` is the directory the agent is
+    /// working in now. When that is in another work tree than the one on
+    /// screen, as it is once the agent has entered a git worktree or left
+    /// one, the changes of that work tree are shown instead. The review of
+    /// the one that is left is saved there, for when the agent is back.
+    pub fn follow(&mut self, dir: PathBuf) {
+        if self.agent_dir.as_ref() == Some(&dir) {
+            return;
+        }
+        // A comment being written and a review under way are about the
+        // work tree on screen, which stays until they are done.
+        if self.draft.is_some() || self.picking.is_some() || self.reviewing.is_some() {
+            return;
+        }
+        // An agent that is in no repository has nothing to show, so what
+        // it last worked on stays.
+        let found = Repo::discover(&dir).ok();
+        let shown = self.repo.as_ref().map(|repo| repo.root());
+        let Some(repo) = found.filter(|found| Some(found.root()) != shown) else {
+            self.agent_dir = Some(dir);
+            return;
+        };
+        // A work tree that the agent made is usually inside the one it left.
+        let inside = shown.and_then(|shown| repo.root().strip_prefix(shown).ok());
+        let to = inside.unwrap_or(repo.root()).display().to_string();
+        // Comments that can't be saved would be lost by leaving, so the
+        // work tree stays until they are sent or deleted.
+        self.persist();
+        let saved = self.store.as_ref().is_some_and(|store| !store.failed);
+        let kept = self.review.len();
+        if kept > 0 && !saved {
+            return;
+        }
+
+        self.close_repo();
+        self.agent_dir = Some(dir.clone());
+        self.dir = dir;
+        self.repo = Some(repo);
+        self.open_repo();
+        self.reload();
+
+        // What went wrong with reading the changes is worth more than this.
+        if matches!(self.notice, Some(Notice::Error(_))) {
+            return;
+        }
+        let agent = self.agent.as_ref().and_then(|agent| agent.program()).unwrap_or("the agent");
+        let mut message = format!("Following {agent} to {to}.");
+        if kept > 0 {
+            message += &format!(" {} saved for when it is back.", comment_count(kept));
+        }
+        if !self.review.is_empty() {
+            message += &format!(" Restored {} from last time.", comment_count(self.review.len()));
+        }
+        self.info(message);
     }
 
     /// Records how wide the screen is. The cursor stays on what it was on,
@@ -584,13 +666,45 @@ impl App {
         }
     }
 
+    /// Lets go of the work tree on screen, and of everything that is about
+    /// it: its changes, its review and where the cursor was. What is kept
+    /// between runs must have been saved first.
+    fn close_repo(&mut self) {
+        self.repo = None;
+        self.store = None;
+        self.base = Base::Start;
+        self.base_label.clear();
+        self.files.clear();
+        self.focus = None;
+        self.review.clear();
+        self.suggestions.clear();
+        self.unplaced.clear();
+        self.review_paths.clear();
+        self.last_review = None;
+        self.last_reviewer = None;
+        self.choices.clear();
+        self.cursor = Cursor::default();
+        self.confirming = None;
+        self.summary_path = None;
+        self.start = None;
+        self.reviewed_tree = None;
+        self.shown_tree = None;
+    }
+
     /// Takes up a repository that was just found: notes where it started,
     /// and restores the review saved there.
     fn open_repo(&mut self) {
         let Some(repo) = &self.repo else {
             return;
         };
-        self.start = repo.head().ok();
+        // A work tree that was shown before starts where it did then.
+        let root = repo.root();
+        if !self.starts.contains_key(root)
+            && let Ok(head) = repo.head()
+        {
+            self.starts.insert(root.to_path_buf(), head);
+        }
+        self.start = self.starts.get(root).cloned();
         self.summary_path = summary::path(repo).ok();
         let opened = repo.git_path("orbital/review.json").and_then(Store::open);
         let (store, saved) = match opened {

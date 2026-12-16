@@ -40,6 +40,10 @@ static INDEX_COUNT: AtomicUsize = AtomicUsize::new(0);
 pub struct Repo {
     root: PathBuf,
     git_dir: PathBuf,
+    /// The directory of the repository that the work tree belongs to. It
+    /// is `git_dir` itself, except in a work tree added with `git worktree`,
+    /// whose own directory holds only what is the work tree's alone.
+    common_dir: PathBuf,
     /// The index that snapshots are written through: a copy of the real
     /// one, in the system's temporary directory. Removed on drop.
     snapshot_index: PathBuf,
@@ -66,16 +70,20 @@ pub struct Snapshot {
 impl Repo {
     /// Finds the work tree that contains `dir`.
     pub fn discover(dir: &Path) -> Result<Self> {
-        let output = git(dir, &["rev-parse", "--show-toplevel", "--absolute-git-dir"])?;
+        let output = git(dir, &["rev-parse", "--show-toplevel", "--absolute-git-dir", "--git-common-dir"])?;
         let mut lines = output.lines();
-        let (Some(root), Some(git_dir)) = (lines.next(), lines.next()) else {
+        let (Some(root), Some(git_dir), Some(common_dir)) = (lines.next(), lines.next(), lines.next()) else {
             bail!("git rev-parse printed less than it should");
         };
+        // Git may print this one as a path from `dir`, with links in it.
+        let common_dir = dir.join(common_dir);
+        let common_dir = common_dir.canonicalize().unwrap_or(common_dir);
         let id = INDEX_COUNT.fetch_add(1, Ordering::Relaxed);
         let index = format!("orbital-{}-{id}.index", std::process::id());
         Ok(Self {
             root: PathBuf::from(root),
             git_dir: PathBuf::from(git_dir),
+            common_dir,
             snapshot_index: std::env::temp_dir().join(index),
             copied: Cell::new(None),
         })
@@ -85,9 +93,16 @@ impl Repo {
         &self.root
     }
 
-    /// The repository's own directory, usually `.git` under the root.
+    /// The work tree's own git directory, usually `.git` under the root.
+    /// It holds the work tree's HEAD and its index.
     pub fn git_dir(&self) -> &Path {
         &self.git_dir
+    }
+
+    /// The directory of the repository, which holds its branches. A work
+    /// tree added with `git worktree` shares it with the others.
+    pub fn common_dir(&self) -> &Path {
+        &self.common_dir
     }
 
     /// Where git keeps the file `name` for this work tree, such as
@@ -149,15 +164,16 @@ impl Repo {
             .cloned()
             .collect();
         too_large.sort();
+        let left_out: Vec<String> = too_large.iter().cloned().chain(self.nested_work_trees()).collect();
 
         // The snapshot index is used again from one snapshot to the next,
         // and git may since have cleaned away the contents it records for
         // untracked files. Then a fresh copy of the real index is tried.
-        let tree = match self.write_tree(&too_large) {
+        let tree = match self.write_tree(&left_out) {
             Ok(tree) => tree,
             Err(_) => {
                 self.copied.set(None);
-                self.write_tree(&too_large)?
+                self.write_tree(&left_out)?
             }
         };
 
@@ -220,11 +236,24 @@ impl Repo {
         Ok(paths)
     }
 
-    /// Adds the work tree to the snapshot index, apart from `too_large`,
+    /// The repository's other work trees that are inside this one, as paths
+    /// from the root. An agent may keep the ones it makes there, as Claude
+    /// Code does under `.claude/worktrees`. Git would add each to a snapshot
+    /// as a repository of its own, a change that is none of this work
+    /// tree's.
+    fn nested_work_trees(&self) -> Vec<String> {
+        // Each work tree is listed as "worktree " and its path.
+        let list = git(&self.root, &["worktree", "list", "--porcelain"]).unwrap_or_default();
+        let paths = list.lines().filter_map(|line| line.strip_prefix("worktree "));
+        let inside = paths.filter_map(|path| Path::new(path).strip_prefix(&self.root).ok()?.to_str());
+        inside.filter(|path| !path.is_empty()).map(str::to_string).collect()
+    }
+
+    /// Adds the work tree to the snapshot index, apart from `left_out`,
     /// and writes the index to a tree.
-    fn write_tree(&self, too_large: &[String]) -> Result<String> {
+    fn write_tree(&self, left_out: &[String]) -> Result<String> {
         self.copy_index()?;
-        let excluded = too_large.iter().map(|path| format!(":(exclude,literal){path}"));
+        let excluded = left_out.iter().map(|path| format!(":(exclude,literal){path}"));
         let mut add: Vec<String> = ["add", "--all", "--ignore-errors", "--", "."].map(String::from).into();
         add.extend(excluded);
         let add: Vec<&str> = add.iter().map(String::as_str).collect();
@@ -233,11 +262,12 @@ impl Repo {
         // worth having, so the failure is let go.
         let _ = self.git_with_index(&add);
         // A file that was added while it was small, and has grown since, is
-        // taken out again.
-        if !too_large.is_empty() {
+        // taken out again, and so is a work tree that was added before git
+        // listed it as one.
+        if !left_out.is_empty() {
             let mut remove: Vec<String> =
                 ["rm", "--cached", "--force", "--quiet", "--ignore-unmatch", "--"].map(String::from).into();
-            remove.extend(too_large.iter().map(|path| format!(":(literal){path}")));
+            remove.extend(left_out.iter().map(|path| format!(":(literal){path}")));
             let remove: Vec<&str> = remove.iter().map(String::as_str).collect();
             self.git_with_index(&remove)?;
         }
@@ -543,6 +573,31 @@ pub mod tests {
         let now = repo.snapshot().unwrap();
         let changes = repo.changes(&repo.head().unwrap(), &now).unwrap();
         assert_eq!(summary(&changes), [("notes.txt", Status::Untracked, (1, 0))]);
+    }
+
+    #[test]
+    fn another_work_tree_inside_this_one_is_none_of_its_changes() {
+        let temp = TempRepo::new("nested");
+        temp.write("a.txt", "one\n");
+        temp.commit_all("first");
+        temp.git(&["worktree", "add", "--quiet", ".claude/worktrees/task", "-b", "task"]);
+        temp.write(".claude/worktrees/task/a.txt", "one\ntwo\n");
+        temp.write("notes.txt", "draft\n");
+
+        let repo = temp.repo();
+        let now = repo.snapshot().unwrap();
+        let changes = repo.changes(&repo.head().unwrap(), &now).unwrap();
+        assert_eq!(summary(&changes), [("notes.txt", Status::Untracked, (1, 0))]);
+
+        // The work tree itself shows what changed in it, and keeps its
+        // HEAD and index apart from the repository's branches.
+        let inside = Repo::discover(&temp.dir.join(".claude/worktrees/task")).unwrap();
+        let now = inside.snapshot().unwrap();
+        let changes = inside.changes(&inside.head().unwrap(), &now).unwrap();
+        assert_eq!(summary(&changes), [("a.txt", Status::Modified, (1, 0))]);
+        assert_eq!(inside.git_dir(), temp.dir.join(".git/worktrees/task"));
+        assert_eq!(inside.common_dir(), temp.dir.join(".git"));
+        assert_eq!(repo.common_dir(), repo.git_dir());
     }
 
     #[test]

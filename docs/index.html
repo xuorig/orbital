@@ -352,6 +352,7 @@ ln -s "$PWD/rex/orbital.lua" ~/.config/rex/orbital.lua</code></pre>
 <section id="use">
   <h2>Use</h2>
   <p>Focus the pane your agent runs in and press the key. Orbital opens to its right, in the agent's directory, and lists every file the agent has changed: staged, unstaged and untracked, and committed since Orbital started.</p>
+  <p>Orbital goes where the agent goes. When the agent starts working in a git worktree, as Claude Code does when it is started with <code>--worktree</code> or asked to work in one, Orbital shows the changes of that worktree within a second or so, and goes back with the agent when it leaves. Each worktree has a review of its own, so comments you haven't sent stay with the checkout they are about.</p>
   <p>A file with a small diff shows the diff right under its name, so a few small changes can be reviewed without leaving the page. A larger diff starts closed; <kbd>tab</kbd> opens it in place, and <kbd>enter</kbd> gives the file the whole screen.</p>
 
   <table class="keys">

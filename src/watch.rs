@@ -25,18 +25,28 @@ pub struct Watch {
 /// Under `git_dir`, only changes to what the work tree is compared with
 /// count: HEAD, the branches and the index. The rest, such as the objects
 /// that reading the changes writes, would make each reading cause another.
-pub fn watch(root: &Path, git_dir: &Path, on_change: impl Fn() + Send + 'static) -> Result<Watch> {
-    let git_dir = git_dir.to_path_buf();
+///
+/// A work tree added with `git worktree` has its `git_dir` outside it, and
+/// its branches in `common_dir`, the directory of the repository it belongs
+/// to. Those are watched too, so that a commit there is noticed.
+pub fn watch(root: &Path, git_dir: &Path, common_dir: &Path, on_change: impl Fn() + Send + 'static) -> Result<Watch> {
+    let filter_dir = git_dir.to_path_buf();
     let (changed, changes) = mpsc::channel();
     let mut watcher = notify::recommended_watcher(move |event: notify::Result<notify::Event>| {
-        if event.is_ok_and(|event| counts(&event, &git_dir)) {
+        if event.is_ok_and(|event| counts(&event, &filter_dir)) {
             let _ = changed.send(());
         }
     })
     .context("Could not start watching for changes")?;
-    watcher
-        .watch(root, RecursiveMode::Recursive)
-        .with_context(|| format!("Could not watch {}", root.display()))?;
+    let mut watch = |dir: &Path, mode| {
+        watcher.watch(dir, mode).with_context(|| format!("Could not watch {}", dir.display()))
+    };
+    watch(root, RecursiveMode::Recursive)?;
+    if !git_dir.starts_with(root) {
+        // HEAD and the index are right in the directory.
+        watch(git_dir, RecursiveMode::NonRecursive)?;
+        watch(&common_dir.join("refs"), RecursiveMode::Recursive)?;
+    }
 
     // This thread ends when the watcher is dropped, which closes the channel.
     thread::spawn(move || report_bursts(&changes, on_change));
@@ -130,6 +140,42 @@ mod tests {
     }
 
     #[test]
+    fn a_work_tree_with_its_git_directory_elsewhere_counts_the_same_changes() {
+        let git_dir = Path::new("/work/.git/worktrees/task");
+        let counts = |path: &str| path_counts(Path::new(path), git_dir);
+        assert!(counts("/work/.claude/worktrees/task/src/main.rs"));
+        assert!(counts("/work/.git/worktrees/task/HEAD"));
+        assert!(counts("/work/.git/worktrees/task/index"));
+        assert!(!counts("/work/.git/worktrees/task/index.lock"));
+        assert!(!counts("/work/.git/worktrees/task/orbital/review.json"));
+        // The branches are the repository's, and only they are watched there.
+        assert!(counts("/work/.git/refs/heads/task"));
+    }
+
+    #[test]
+    fn notices_a_commit_in_a_work_tree_with_its_git_directory_elsewhere() {
+        let temp = crate::git::tests::TempRepo::new("watch-linked");
+        temp.write("a.txt", "one\n");
+        temp.commit_all("first");
+        temp.git(&["worktree", "add", "--quiet", "linked", "-b", "task"]);
+        let repo = crate::git::Repo::discover(&temp.dir.join("linked")).unwrap();
+
+        let (reported, reports) = mpsc::channel();
+        let _watch = watch(repo.root(), repo.git_dir(), repo.common_dir(), move || {
+            let _ = reported.send(());
+        })
+        .unwrap();
+
+        // An empty commit changes no file of the work tree: only where its
+        // branch is.
+        thread::sleep(Duration::from_millis(200));
+        while reports.try_recv().is_ok() {}
+        let commit = ["-C", "linked", "commit", "--quiet", "--allow-empty", "-m", "second"];
+        temp.git(&commit);
+        assert!(reports.recv_timeout(Duration::from_secs(10)).is_ok(), "the commit was not reported");
+    }
+
+    #[test]
     fn notices_a_file_written_under_the_directory() {
         let dir = std::env::temp_dir().join(format!("orbital-watch-test-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
@@ -137,7 +183,7 @@ mod tests {
         let dir = dir.canonicalize().unwrap();
 
         let (reported, reports) = mpsc::channel();
-        let _watch = watch(&dir, &dir.join(".git"), move || {
+        let _watch = watch(&dir, &dir.join(".git"), &dir.join(".git"), move || {
             let _ = reported.send(());
         })
         .unwrap();

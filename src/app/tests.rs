@@ -1308,3 +1308,103 @@ fn a_reviewer_is_given_what_the_user_and_the_repository_ask_of_a_review() {
     );
     assert_eq!(app.take_review_request().unwrap().repo_instructions, None);
 }
+
+/// What the notice says, when it is no error.
+fn info(app: &App) -> Option<&str> {
+    match &app.notice {
+        Some(Notice::Info(message)) => Some(message),
+        _ => None,
+    }
+}
+
+/// The root of the work tree on screen.
+fn shown_root(app: &App) -> Option<&std::path::Path> {
+    app.repo.as_ref().map(|repo| repo.root())
+}
+
+/// A repository with two changes and a work tree of its own inside it,
+/// where an agent keeps the ones it makes. Returns the work tree's root.
+fn repo_with_a_work_tree(name: &str) -> (TempRepo, PathBuf) {
+    let temp = repo_with_two_changes(name);
+    temp.git(&["worktree", "add", "--quiet", ".claude/worktrees/task", "-b", "task"]);
+    let task = temp.dir.join(".claude/worktrees/task");
+    (temp, task)
+}
+
+#[test]
+fn the_app_follows_the_agent_into_a_work_tree_and_back() {
+    let (temp, task) = repo_with_a_work_tree("app-follow");
+    let mut app = App::new(temp.dir.clone(), None, Config::default());
+    assert_eq!(paths(&app), [("a.txt", false), ("b.txt", false)]);
+    press(&mut app, &[DOWN, DOWN, DOWN]);
+    comment(&mut app, "why more?");
+
+    // Another directory of the same work tree is no move.
+    std::fs::create_dir(temp.dir.join("sub")).unwrap();
+    app.follow(temp.dir.join("sub"));
+    assert_eq!(shown_root(&app), Some(temp.dir.as_path()));
+    assert_eq!(app.review.len(), 1);
+
+    // The agent enters the work tree, and changes a file there.
+    temp.write(".claude/worktrees/task/c.txt", "c\n");
+    app.follow(task.clone());
+    assert_eq!(shown_root(&app), Some(task.as_path()));
+    assert_eq!(paths(&app), [("c.txt", false)]);
+    assert!(app.review.is_empty());
+    assert_eq!(
+        info(&app),
+        Some("Following the agent to .claude/worktrees/task. 1 comment saved for when it is back.")
+    );
+
+    // Back where it was, the comment is there again, and the changes are
+    // still compared with the commit that was last at the start.
+    temp.git(&["commit", "--quiet", "-am", "the agent's work"]);
+    app.follow(temp.dir.clone());
+    assert_eq!(shown_root(&app), Some(temp.dir.as_path()));
+    assert_eq!(paths(&app), [("a.txt", false), ("b.txt", false)]);
+    let anchor = Anchor { line: 2, side: Side::New };
+    assert_eq!(app.review.get("a.txt", anchor).unwrap().text, "why more?");
+    assert!(info(&app).unwrap().ends_with("Restored 1 comment from last time."));
+}
+
+#[test]
+fn a_comment_being_written_keeps_its_work_tree_on_screen() {
+    let (temp, task) = repo_with_a_work_tree("app-follow-draft");
+    let mut app = App::new(temp.dir.clone(), None, Config::default());
+    press(&mut app, &[DOWN, DOWN, DOWN]);
+    app.handle(Command::Comment);
+    type_text(&mut app, "why");
+    app.follow(task.clone());
+    assert_eq!(shown_root(&app), Some(temp.dir.as_path()));
+
+    // Once it is written, the app goes where the agent already is.
+    app.edit(Edit::Submit);
+    app.follow(task.clone());
+    assert_eq!(shown_root(&app), Some(task.as_path()));
+}
+
+#[test]
+fn comments_that_cannot_be_saved_are_not_left_behind() {
+    let (temp, _) = repo_with_a_work_tree("app-follow-unsaved");
+    // In no repository, there is nowhere to save a review.
+    let mut app = app_with_open_diff();
+    press(&mut app, &[DOWN, DOWN]);
+    comment(&mut app, "why");
+    app.follow(temp.dir.clone());
+    assert!(app.repo.is_none());
+    assert_eq!(app.review.len(), 1);
+
+    press(&mut app, &[Command::DeleteAllComments, Command::DeleteAllComments]);
+    app.follow(temp.dir.clone());
+    assert_eq!(shown_root(&app), Some(temp.dir.as_path()));
+    assert_eq!(paths(&app), [("a.txt", false), ("b.txt", false)]);
+}
+
+#[test]
+fn an_agent_in_no_repository_leaves_the_last_one_on_screen() {
+    let (temp, _) = repo_with_a_work_tree("app-follow-nowhere");
+    let mut app = App::new(temp.dir.clone(), None, Config::default());
+    app.follow(PathBuf::from("/nonexistent/orbital-test"));
+    assert_eq!(shown_root(&app), Some(temp.dir.as_path()));
+    assert_eq!(app.files.len(), 2);
+}

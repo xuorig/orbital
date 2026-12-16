@@ -1,5 +1,6 @@
 //! The AI agent's pane in Rex, reached over one connection to the Rex server.
 
+use std::path::PathBuf;
 use std::time::Duration;
 
 use anyhow::Result;
@@ -104,20 +105,33 @@ impl Agent {
         Ok(())
     }
 
+    /// The directory the pane is working in, when Rex can tell: that of
+    /// the program in its foreground, which is the agent. It changes when
+    /// the agent goes to work elsewhere, as in a git worktree.
+    pub fn dir(&mut self) -> Option<PathBuf> {
+        let process = self.process().ok()?;
+        process["foreground"]["cwd"].as_str().map(PathBuf::from)
+    }
+
     /// Asks Rex which program is in the foreground of the pane.
     fn find_program(&mut self) -> Result<Option<String>> {
-        let process = self.request(|link, block| {
+        let process = self.process()?;
+        let foreground = &process["foreground"];
+        let program = foreground["argv0"].as_str().or(foreground["name"].as_str());
+        // A program started by its full path is known by its file name.
+        Ok(program.map(|program| program.rsplit('/').next().unwrap_or(program).to_string()))
+    }
+
+    /// Asks Rex about the processes of the pane.
+    fn process(&mut self) -> Result<Value> {
+        self.request(|link, block| {
             link.client.block_call(
                 "com.superlogical.terminal.process",
                 &link.session_id,
                 block,
                 Value::Null,
             )
-        })?;
-        let foreground = &process["foreground"];
-        let program = foreground["argv0"].as_str().or(foreground["name"].as_str());
-        // A program started by its full path is known by its file name.
-        Ok(program.map(|program| program.rsplit('/').next().unwrap_or(program).to_string()))
+        })
     }
 
     /// Runs `request` on the connection, opening one first if there is none.
